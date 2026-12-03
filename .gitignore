@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+agentos.db
+workspace/
+.demo/
