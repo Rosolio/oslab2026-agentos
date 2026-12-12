@@ -179,6 +179,22 @@ def cmd_show(args) -> int:
     return 0
 
 
+def cmd_delete(args) -> int:
+    store = Store(config.DB_PATH)
+    try:
+        task = store.delete_task(args.task_id)
+    except ValueError as exc:
+        print(f"[错误] {exc}")
+        return 1
+    if task is None:
+        print(f"[错误] 找不到任务 #{args.task_id}")
+        return 1
+    print(f"已删除任务 #{args.task_id} 及其状态、分块、检查点和日志。")
+    if task["result_path"]:
+        print(f"已生成的报告文件保留在：{task['result_path']}")
+    return 0
+
+
 def cmd_logs(args) -> int:
     store = Store(config.DB_PATH)
     events = store.list_events(task_id=args.task_id, limit=args.limit)
@@ -192,6 +208,16 @@ def cmd_demo(args) -> int:
     from .demo import run_demo
 
     return run_demo()
+
+
+def cmd_gui(args) -> int:
+    try:
+        from .gui import launch
+    except ImportError as exc:
+        print(f"[错误] 无法加载桌面界面：{exc}")
+        return 1
+    launch()
+    return 0
 
 
 def build_parser():
@@ -225,6 +251,10 @@ def build_parser():
     show.add_argument("task_id", type=int)
     show.set_defaults(func=cmd_show)
 
+    delete = sub.add_parser("delete", help="删除未运行的任务记录")
+    delete.add_argument("task_id", type=int)
+    delete.set_defaults(func=cmd_delete)
+
     logs = sub.add_parser("logs", help="查看运行日志")
     logs.add_argument("task_id", type=int, nargs="?")
     logs.add_argument("--limit", type=int, default=30)
@@ -232,6 +262,9 @@ def build_parser():
 
     demo = sub.add_parser("demo", help="运行故障恢复演示")
     demo.set_defaults(func=cmd_demo)
+
+    gui = sub.add_parser("gui", help="打开 AgentOS 桌面界面")
+    gui.set_defaults(func=cmd_gui)
     return parser
 
 

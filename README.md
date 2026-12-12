@@ -19,9 +19,13 @@ python3 -m agentos submit 资料1.pdf 资料2.pdf   # 提交任务（按内容�
 python3 -m agentos run                           # 启动 FIFO 调度器，单执行槽位
 python3 -m agentos status                        # 查看任务状态与分块进度
 python3 -m agentos show 1                        # 在终端查看任务 1 的报告
+python3 -m agentos delete 1                      # 删除任务记录
 python3 -m agentos watch 资料目录                # 监视目录并自动提交稳定文件
+python3 -m agentos gui                            # 打开桌面界面
 python3 -m agentos logs [任务号]                 # 查看运行日志
 ```
+
+Windows 也可以在 PowerShell 中使用 `py -m agentos ...`。若从 GUI 启动命令后还要继续在同一终端输入，可用 `Start-Process -FilePath py -ArgumentList @('-m', 'agentos', 'gui') -WorkingDirectory (Get-Location)` 独立启动窗口。
 
 生成物默认位于 `agentos.db`（状态库）和 `workspace/`（Markdown 报告）。
 
@@ -32,6 +36,18 @@ python3 -m agentos logs [任务号]                 # 查看运行日志
 watch 命令每 2 秒扫描指定目录的第一层。文件大小和修改时间连续两次扫描未变化后才会入队，支持 PDF、TXT 和 Markdown。按 Ctrl+C 停止监视。目录监视采用轮询，不需要额外安装文件监听依赖。
 
 show 命令直接在终端输出指定任务的报告。status 会显示任务阶段、已完成分块、模型调用失败次数、任务级重试轮次和报告路径。
+
+gui 命令会打开 Tkinter 桌面界面，可选择资料、启动队列、查看任务进度、运行日志和生成报告，也可删除非运行中的任务记录。Tkinter 随 Python 提供，不需要额外安装 GUI 依赖。
+
+GUI 任务列表自动刷新。选中任务后，下方显示该任务日志和失败原因。双击任务行或点击“查看报告”打开已生成报告。删除按钮仅删除非运行中任务的数据库记录和相关日志。
+
+在 Windows PowerShell 中，若希望启动 GUI 后继续使用当前终端，可在项目目录运行：
+
+~~~powershell
+Start-Process -FilePath py -ArgumentList @('-m', 'agentos', 'gui') -WorkingDirectory (Get-Location)
+~~~
+
+delete 命令和 GUI 删除按钮会删除任务状态、分块、检查点和运行日志。运行中的任务不能删除，已生成的报告文件会保留。
 
 ~~~bash
 python3 -m agentos watch 资料目录 --interval 2
@@ -61,7 +77,7 @@ python3 -m agentos show 2
 | 异常情况 | 处理方式 |
 | --- | --- |
 | 程序被强制关闭 | 重启时把 `running` 任务退回队列，从 `stage` + 分块结果继续 |
-| 模型调用暂时失败 | 单次调用重试耗尽后进入 retry_wait，按退避时间重新加入 FIFO 队尾；最多进行 3 轮任务重试 |
+| 模型调用超时或暂时失败 | 每次模型调用运行在可终止的隔离进程中；超时会终止并回收该进程。单次调用重试耗尽后进入 retry_wait，按退避时间重新加入 FIFO 队尾；最多进行 3 轮任务重试 |
 | 文件重复提交 | SHA-256 内容哈希唯一约束，直接复用已有任务 |
 | 文件在提交后变化 | 解析前后重新校验 SHA-256，版本不一致时停止任务并提示重新提交 |
 | 文件损坏 | 该任务进入 `failed`，记录原因，后续任务继续执行 |
@@ -69,6 +85,8 @@ python3 -m agentos show 2
 | 任务失败阻塞 | 永久失败任务和等待重试任务不会阻挡其他就绪任务 |
 
 任务级重试次数和等待时间可通过 AGENTOS_TASK_RETRIES、AGENTOS_RETRY_BACKOFF、AGENTOS_RETRY_MAX_BACKOFF 配置。内部单次模型调用次数由 AGENTOS_RETRIES 控制。旧版 SQLite 数据库启动时会自动增加队列和重试字段。
+
+模型调用使用 multiprocessing 的 spawn 模式单独启动进程。超时后会终止并回收该进程，避免后台调用继续占用执行槽位。每次调用会增加一次进程启动开销。自定义模型对象需要支持 spawn 序列化；内置 AnthropicModel 会在工作进程中重建 SDK 客户端。
 ### 故障注入（用于实验与演示）
 
 ```bash
@@ -137,10 +155,21 @@ AGENTOS_MODEL=anthropic python3 -m agentos run
 
 目录监视采用标准库轮询，默认间隔 2 秒。结果展示使用 status 和 show 命令行入口，未增加额外 Web UI 依赖。
 
-本轮完成静态 Python 语法检查和 git diff --check。没有运行项目故障演示或测试套件。
+第一次迭代提交时完成了静态 Python 语法检查和 `git diff --check`，当时尚未运行项目测试套件。后续新增的自动化回归测试及人工演示步骤见 [test.md](test.md)。
 
 本轮仍遵守第一版范围。扫描件 OCR、多 Agent 通信、分布式调度和向量记忆留作后续扩展。
 
 ## 第一版范围
 
 单机、单 Agent、单执行槽位、统一模型接口、FIFO 调度、目录监视、任务状态持久化、检查点恢复、有限重试和报告查看。扫描件 OCR、多 Agent 通信、分布式调度与向量记忆仍作为后续扩展。
+
+## 后续新增功能
+
+第一次迭代提交后增加了以下能力：
+
+- **模型超时隔离**：每次模型调用在独立子进程运行。调用超时会终止并回收子进程，避免原线程超时返回后模型请求仍在后台运行。自定义模型需要支持 `multiprocessing` 的 `spawn` 序列化。
+- **桌面 GUI**：新增 `py -m agentos gui`，可添加资料、执行队列、查看状态/分块进度/日志和报告。
+- **任务删除**：GUI 删除按钮或 `py -m agentos delete <任务号>` 可删除非运行中任务的数据库记录、分块、检查点和事件日志。已生成的报告文件保留。
+- **自动化回归测试**：`py -m unittest discover -v` 验证超时子进程终止、GUI 工作线程中的进程调用，以及任务删除和运行中任务保护。
+
+人工测试步骤和演示流程见 [test.md](test.md)。

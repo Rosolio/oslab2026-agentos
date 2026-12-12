@@ -3,10 +3,10 @@
 工具调用记录运行日志，并支持超时、重试、输入版本校验和故障注入。
 """
 
+import multiprocessing
 import os
 import signal
 import tempfile
-import threading
 import time
 
 from . import config
@@ -25,23 +25,66 @@ class ToolTimeout(ToolError):
     pass
 
 
-def _run_with_timeout(fn, timeout: float):
-    box = {}
-
-    def worker():
+def _model_worker(connection, model, system: str, user: str):
+    try:
+        connection.send((True, model.complete(system, user)))
+    except BaseException as exc:  # noqa: BLE001 - 将工作进程错误传回调度进程
         try:
-            box["value"] = fn()
-        except BaseException as exc:  # noqa: BLE001 - 原样传给调用方
-            box["error"] = exc
+            connection.send((False, type(exc).__name__, str(exc)))
+        except (BrokenPipeError, EOFError, OSError):
+            pass
+    finally:
+        connection.close()
 
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
-    thread.join(timeout)
-    if thread.is_alive():
-        raise ToolTimeout(f"工具调用超过 {timeout:g}s 未返回")
-    if "error" in box:
-        raise box["error"]
-    return box.get("value")
+
+def _stop_worker(process):
+    if process.is_alive():
+        process.terminate()
+        process.join(timeout=0.2)
+    if process.is_alive():
+        process.kill()
+        process.join()
+
+
+def _run_with_timeout(model, system: str, user: str, timeout: float):
+    if timeout <= 0:
+        raise ValueError("模型调用超时必须大于 0 秒")
+
+    deadline = time.monotonic() + timeout
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    process = context.Process(
+        target=_model_worker,
+        args=(sender, model, system, user),
+        daemon=True,
+    )
+    try:
+        process.start()
+    except Exception as exc:
+        receiver.close()
+        sender.close()
+        raise ToolError(f"无法启动模型隔离进程：{exc}") from exc
+    sender.close()
+
+    try:
+        remaining = max(0.0, deadline - time.monotonic())
+        if not receiver.poll(remaining):
+            _stop_worker(process)
+            raise ToolTimeout(f"工具调用超过 {timeout:g}s，已终止隔离进程")
+        try:
+            response = receiver.recv()
+        except EOFError as exc:
+            raise ToolError("模型隔离进程意外退出，没有返回结果") from exc
+        process.join(timeout=1)
+        if process.is_alive():
+            _stop_worker(process)
+        if response[0]:
+            return response[1]
+        raise ToolError(f"{response[1]}: {response[2]}")
+    finally:
+        receiver.close()
+        _stop_worker(process)
+        process.join()
 
 
 class ToolRuntime:
@@ -87,7 +130,7 @@ class ToolRuntime:
                 if self._inject_failure():
                     raise ToolError("注入的模型故障")
                 result = _run_with_timeout(
-                    lambda: self.model.complete(system, user), self.timeout
+                    self.model, system, user, self.timeout
                 )
                 if not isinstance(result, str) or not result.strip():
                     raise ToolError("模型返回了空结果")

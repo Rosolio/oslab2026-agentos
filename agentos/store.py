@@ -81,6 +81,9 @@ class Store:
         self._migrate_tasks()
         self.conn.commit()
 
+    def close(self):
+        self.conn.close()
+
     def _migrate_tasks(self):
         columns = {
             row["name"] for row in self.conn.execute("PRAGMA table_info(tasks)")
@@ -134,6 +137,31 @@ class Store:
     def get_task(self, task_id: int):
         row = self.conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return dict(row) if row else None
+
+    def delete_task(self, task_id: int):
+        """删除任务及其记录，运行中的任务必须先停止。"""
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            row = self.conn.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if row is None:
+                self.conn.rollback()
+                return None
+            task = dict(row)
+            if task["status"] == "running":
+                raise ValueError("运行中的任务不能删除")
+
+            for table in ("chunks", "checkpoints", "events"):
+                self.conn.execute(
+                    f"DELETE FROM {table} WHERE task_id = ?", (task_id,)
+                )
+            self.conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            self.conn.commit()
+            return task
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def list_tasks(self):
         rows = self.conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()

@@ -84,6 +84,12 @@ class AnthropicModel:
         self.model_id = model_id or os.environ.get("AGENTOS_MODEL_ID", "claude-opus-5-5")
         self.max_tokens = max_tokens
 
+    def __getstate__(self):
+        return {"model_id": self.model_id, "max_tokens": self.max_tokens}
+
+    def __setstate__(self, state):
+        self.__init__(model_id=state["model_id"], max_tokens=state["max_tokens"])
+
     def complete(self, system: str, user: str) -> str:
         response = self.client.messages.create(
             model=self.model_id,
