@@ -11,6 +11,11 @@ WORK_DIR = os.environ.get("AGENTOS_WORK", os.path.join(ROOT, "workspace"))
 MODEL_TIMEOUT = float(os.environ.get("AGENTOS_TIMEOUT", "20"))
 MAX_RETRIES = int(os.environ.get("AGENTOS_RETRIES", "3"))
 
+# 模型调用全部失败后，任务进入延迟重试队列的最大次数
+MAX_TASK_RETRIES = int(os.environ.get("AGENTOS_TASK_RETRIES", "3"))
+RETRY_BACKOFF_SECONDS = float(os.environ.get("AGENTOS_RETRY_BACKOFF", "2"))
+RETRY_MAX_BACKOFF_SECONDS = float(os.environ.get("AGENTOS_RETRY_MAX_BACKOFF", "60"))
+
 # 文本分块大小（字符数）
 CHUNK_SIZE = int(os.environ.get("AGENTOS_CHUNK_SIZE", "600"))
 

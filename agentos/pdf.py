@@ -1,18 +1,42 @@
 """PDF 文本提取。
 
-优先级：内置轻量解析 -> pypdf -> pdftotext 命令。
+优先级：pypdf -> pdftotext 命令 -> 内置轻量解析。候选文本会过滤常见乱码和控制字符。
 内置解析只处理未加密、可解压文本流，足以应对课程演示用例。
 """
 
+import hashlib
 import os
 import re
 import shutil
 import subprocess
+import unicodedata
 import zlib
 
 
 class ExtractError(Exception):
     pass
+
+
+def hash_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        for block in iter(lambda: file.read(65536), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _has_unreadable_characters(text: str) -> bool:
+    for char in text:
+        category = unicodedata.category(char)
+        if char == "\ufffd" or category in {"Co", "Cn", "Cs"}:
+            return True
+        if category == "Cc" and char not in "\n\r\t\f":
+            return True
+    return False
+
+
+def _is_usable_text(text: str) -> bool:
+    return len(text.strip()) >= 20 and not _has_unreadable_characters(text)
 
 
 def _unescape(raw: bytes) -> str:
@@ -93,8 +117,11 @@ def extract_text(path: str) -> str:
         raise ExtractError(f"文件不存在: {path}")
     ext = os.path.splitext(path)[1].lower()
     if ext in {".txt", ".md"}:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            return f.read()
+        with open(path, "r", encoding="utf-8", errors="replace") as file:
+            text = file.read()
+        if _has_unreadable_characters(text):
+            raise ExtractError("文本文件包含无法解码或不可读字符")
+        return text
 
     try:
         with open(path, "rb") as f:
@@ -106,16 +133,24 @@ def extract_text(path: str) -> str:
         raise ExtractError("不是有效的 PDF 文件（缺少 %PDF 文件头）")
 
     candidates = (
-        lambda: _simple_extract(raw),
         lambda: _pypdf_extract(path),
         lambda: _pdftotext_extract(path),
+        lambda: _simple_extract(raw),
     )
+    found_unreadable_text = False
     for extract in candidates:
         try:
             text = extract()
         except Exception:
             text = ""
-        if text and len(text.strip()) >= 20:
+        if _is_usable_text(text):
             return text.strip()
+        if text.strip():
+            found_unreadable_text = True
 
+    if found_unreadable_text:
+        raise ExtractError(
+            "PDF 提取结果包含乱码或不可读字符，请检查 PDF 的文本映射；"
+            "扫描件需要 OCR 才能提取。"
+        )
     raise ExtractError("PDF 中没有可提取的文本（可能是扫描件或文件已损坏）")

@@ -3,30 +3,28 @@
 用法：
     python -m agentos submit <pdf...>   # 提交课程资料
     python -m agentos run [--limit N]   # 启动调度器
+    python -m agentos watch <目录>      # 监视目录并自动处理资料
     python -m agentos status            # 查看任务状态
+    python -m agentos show <任务号>     # 查看生成报告
     python -m agentos logs [task_id]    # 查看运行日志
     python -m agentos demo              # 一键故障恢复演示
 """
 
 import argparse
-import hashlib
 import os
 import sys
+import time
 
 from . import config
 from .model import build_model
+from .pdf import hash_file
 from .runtime import AgentRuntime
 from .scheduler import Scheduler
 from .store import Store
 from .tools import ToolRuntime
 
 
-def _hash_file(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(65536), b""):
-            digest.update(block)
-    return digest.hexdigest()
+SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md"}
 
 
 def _build_runtime(store):
@@ -40,8 +38,13 @@ def cmd_submit(args) -> int:
         if not os.path.isfile(path):
             print(f"[错误] 文件不存在: {path}")
             continue
+        try:
+            content_hash = hash_file(path)
+        except OSError as exc:
+            print(f"[错误] 无法读取文件 {path}: {exc}")
+            continue
         task, created = store.add_task(
-            path, os.path.splitext(os.path.basename(path))[0], _hash_file(path)
+            path, os.path.splitext(os.path.basename(path))[0], content_hash
         )
         if created:
             print(f"[任务 #{task['id']}] 已入队: {os.path.basename(path)}")
@@ -57,8 +60,76 @@ def cmd_run(args) -> int:
     store = Store(config.DB_PATH)
     scheduler = Scheduler(store, _build_runtime(store))
     executed = scheduler.run(limit=args.limit)
-    print(f"调度结束，本次执行 {executed} 个任务。")
+    print(f"调度结束，本次执行 {executed} 次任务运行。")
     return 0
+
+
+def cmd_watch(args) -> int:
+    folder = os.path.realpath(args.directory)
+    if not os.path.isdir(folder):
+        print(f"[错误] 监视目录不存在: {folder}")
+        return 2
+    if args.interval <= 0:
+        print("[错误] --interval 必须大于 0")
+        return 2
+
+    store = Store(config.DB_PATH)
+    scheduler = Scheduler(store, _build_runtime(store))
+    observations = {}
+    submitted_signatures = {}
+    print(f"正在监视目录：{folder}")
+    print("检测到稳定的 PDF、TXT 或 Markdown 文件后自动入队。按 Ctrl+C 停止。")
+
+    try:
+        while True:
+            try:
+                entries = list(os.scandir(folder))
+            except OSError as exc:
+                print(f"[警告] 无法扫描目录：{exc}")
+                time.sleep(args.interval)
+                continue
+
+            for entry in entries:
+                extension = os.path.splitext(entry.name)[1].lower()
+                if extension not in SUPPORTED_EXTENSIONS:
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    stat = entry.stat()
+                except OSError:
+                    continue
+
+                path = os.path.abspath(entry.path)
+                signature = (stat.st_size, stat.st_mtime_ns)
+                previous = observations.get(path)
+                stable_scans = previous[1] + 1 if previous and previous[0] == signature else 1
+                observations[path] = (signature, stable_scans)
+                if stable_scans < 2 or submitted_signatures.get(path) == signature:
+                    continue
+
+                try:
+                    content_hash = hash_file(path)
+                    task, created = store.add_task(
+                        path, os.path.splitext(entry.name)[0], content_hash
+                    )
+                except OSError as exc:
+                    print(f"[警告] 暂时无法读取 {entry.name}：{exc}")
+                    continue
+                submitted_signatures[path] = signature
+                if created:
+                    print(f"[任务 #{task['id']}] 已入队：{entry.name}")
+                else:
+                    print(
+                        f"[去重] 内容已处理，跳过：{entry.name} "
+                        f"（任务 #{task['id']}，状态 {task['status']}）"
+                    )
+
+            scheduler.run(limit=1, wait_for_retry=False)
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print("\n已停止目录监视。")
+        return 0
 
 
 def cmd_status(args) -> int:
@@ -67,17 +138,44 @@ def cmd_status(args) -> int:
     if not tasks:
         print("暂无任务。")
         return 0
-    print(f"{'ID':<4}{'状态':<10}{'阶段':<12}{'重试':<6}{'标题'}")
-    print("-" * 72)
+    print(f"{'ID':<4}{'状态':<12}{'阶段':<12}{'模型失败/任务重试轮次':<20}{'标题'}")
+    print("-" * 88)
     for task in tasks:
+        retry_status = f"{task['retry_count']}/{task['retry_round']}"
         print(
-            f"{task['id']:<4}{task['status']:<10}{task['stage']:<12}"
-            f"{task['retry_count']:<6}{task['title']}"
+            f"{task['id']:<4}{task['status']:<12}{task['stage']:<12}"
+            f"{retry_status:<20}{task['title']}"
         )
+        progress = store.chunk_progress(task["id"])
+        if progress["total"]:
+            print(
+                f"     分块进度：摘要 {progress['summarized']}/{progress['total']}，"
+                f"复习题 {progress['questioned']}/{progress['total']}"
+            )
+        if task["retry_at"]:
+            print(f"     计划重试：{task['retry_at']}")
         if task["error"]:
             print(f"     错误：{task['error']}")
         if task["result_path"]:
             print(f"     报告：{task['result_path']}")
+    return 0
+
+
+def cmd_show(args) -> int:
+    store = Store(config.DB_PATH)
+    task = store.get_task(args.task_id)
+    if task is None:
+        print(f"[错误] 找不到任务 #{args.task_id}")
+        return 1
+    if not task["result_path"]:
+        print(f"任务 #{args.task_id} 尚无报告，当前状态：{task['status']}")
+        return 1
+    try:
+        with open(task["result_path"], "r", encoding="utf-8") as report:
+            sys.stdout.write(report.read())
+    except OSError as exc:
+        print(f"[错误] 无法读取报告 {task['result_path']}: {exc}")
+        return 1
     return 0
 
 
@@ -102,24 +200,38 @@ def build_parser():
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("submit", help="提交课程 PDF")
-    p.add_argument("paths", nargs="+")
-    p.set_defaults(func=cmd_submit)
+    submit = sub.add_parser("submit", help="提交课程资料")
+    submit.add_argument("paths", nargs="+")
+    submit.set_defaults(func=cmd_submit)
 
-    p = sub.add_parser("run", help="启动调度器并执行队列")
-    p.add_argument("--limit", type=int, default=None, help="本次最多执行的任务数")
-    p.set_defaults(func=cmd_run)
+    run = sub.add_parser("run", help="启动调度器并执行队列")
+    run.add_argument("--limit", type=int, default=None, help="本次最多执行的任务次数")
+    run.set_defaults(func=cmd_run)
 
-    p = sub.add_parser("status", help="查看任务状态")
-    p.set_defaults(func=cmd_status)
+    watch = sub.add_parser("watch", help="监视目录并自动提交课程资料")
+    watch.add_argument("directory", help="要监视的目录")
+    watch.add_argument(
+        "--interval",
+        type=float,
+        default=2.0,
+        help="扫描间隔秒数，默认 2 秒",
+    )
+    watch.set_defaults(func=cmd_watch)
 
-    p = sub.add_parser("logs", help="查看运行日志")
-    p.add_argument("task_id", type=int, nargs="?")
-    p.add_argument("--limit", type=int, default=30)
-    p.set_defaults(func=cmd_logs)
+    status = sub.add_parser("status", help="查看任务状态")
+    status.set_defaults(func=cmd_status)
 
-    p = sub.add_parser("demo", help="运行故障恢复演示")
-    p.set_defaults(func=cmd_demo)
+    show = sub.add_parser("show", help="在终端查看生成报告")
+    show.add_argument("task_id", type=int)
+    show.set_defaults(func=cmd_show)
+
+    logs = sub.add_parser("logs", help="查看运行日志")
+    logs.add_argument("task_id", type=int, nargs="?")
+    logs.add_argument("--limit", type=int, default=30)
+    logs.set_defaults(func=cmd_logs)
+
+    demo = sub.add_parser("demo", help="运行故障恢复演示")
+    demo.set_defaults(func=cmd_demo)
     return parser
 
 

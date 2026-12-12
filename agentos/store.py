@@ -16,9 +16,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     path         TEXT NOT NULL,
     title        TEXT NOT NULL,
     content_hash TEXT NOT NULL UNIQUE,
-    status       TEXT NOT NULL DEFAULT 'queued',   -- queued / running / done / failed
-    stage        TEXT NOT NULL DEFAULT 'extract',  -- extract / summarize / questions / write / done
+    status       TEXT NOT NULL DEFAULT 'queued',
+    stage        TEXT NOT NULL DEFAULT 'extract',
     retry_count  INTEGER NOT NULL DEFAULT 0,
+    retry_round  INTEGER NOT NULL DEFAULT 0,
+    retry_at     TEXT,
+    queue_order  INTEGER NOT NULL DEFAULT 0,
     error        TEXT,
     result_path  TEXT,
     created_at   TEXT NOT NULL,
@@ -45,14 +48,25 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 CREATE TABLE IF NOT EXISTS events (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id    INTEGER,
-    kind       TEXT NOT NULL DEFAULT 'log',  -- log / model_call / recovery
+    kind       TEXT NOT NULL DEFAULT 'log',
     level      TEXT NOT NULL DEFAULT 'info',
     message    TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 """
 
-TASK_FIELDS = {"status", "stage", "retry_count", "error", "result_path", "title", "path"}
+TASK_FIELDS = {
+    "status",
+    "stage",
+    "retry_count",
+    "retry_round",
+    "retry_at",
+    "queue_order",
+    "error",
+    "result_path",
+    "title",
+    "path",
+}
 
 
 class Store:
@@ -64,25 +78,58 @@ class Store:
         self.conn = sqlite3.connect(db_path)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        self._migrate_tasks()
         self.conn.commit()
+
+    def _migrate_tasks(self):
+        columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(tasks)")
+        }
+        migrations = (
+            ("retry_round", "INTEGER NOT NULL DEFAULT 0"),
+            ("retry_at", "TEXT"),
+            ("queue_order", "INTEGER NOT NULL DEFAULT 0"),
+        )
+        for name, definition in migrations:
+            if name not in columns:
+                self.conn.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
+        self.conn.execute("UPDATE tasks SET queue_order = id WHERE queue_order = 0")
+
+    def _next_queue_order(self) -> int:
+        row = self.conn.execute(
+            "SELECT COALESCE(MAX(queue_order), 0) + 1 FROM tasks"
+        ).fetchone()
+        return int(row[0])
 
     # ---------- 任务 ----------
     def add_task(self, path: str, title: str, content_hash: str):
-        """返回 (task, created)。content_hash 唯一，重复提交直接复用已有任务。"""
+        """返回 (task, created)。相同内容哈希只建立一个任务。"""
         ts = now()
         try:
+            self.conn.execute("BEGIN IMMEDIATE")
             cur = self.conn.execute(
                 "INSERT INTO tasks(path, title, content_hash, created_at, updated_at)"
                 " VALUES (?, ?, ?, ?, ?)",
                 (path, title, content_hash, ts, ts),
             )
+            task_id = cur.lastrowid
+            self.conn.execute(
+                "UPDATE tasks SET queue_order = ? WHERE id = ?",
+                (self._next_queue_order(), task_id),
+            )
             self.conn.commit()
-            return self.get_task(cur.lastrowid), True
+            return self.get_task(task_id), True
         except sqlite3.IntegrityError:
+            self.conn.rollback()
             row = self.conn.execute(
                 "SELECT * FROM tasks WHERE content_hash = ?", (content_hash,)
             ).fetchone()
+            if row is None:
+                raise
             return dict(row), False
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def get_task(self, task_id: int):
         row = self.conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -90,33 +137,61 @@ class Store:
 
     def list_tasks(self):
         rows = self.conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()
-        return [dict(r) for r in rows]
+        return [dict(row) for row in rows]
 
     def update_task(self, task_id: int, **fields):
-        fields = {k: v for k, v in fields.items() if k in TASK_FIELDS}
+        fields = {key: value for key, value in fields.items() if key in TASK_FIELDS}
         if not fields:
             return
         fields["updated_at"] = now()
-        sets = ", ".join(f"{k} = ?" for k in fields)
+        assignments = ", ".join(f"{key} = ?" for key in fields)
         self.conn.execute(
-            f"UPDATE tasks SET {sets} WHERE id = ?", (*fields.values(), task_id)
+            f"UPDATE tasks SET {assignments} WHERE id = ?",
+            (*fields.values(), task_id),
         )
         self.conn.commit()
 
     def next_queued(self):
         row = self.conn.execute(
-            "SELECT * FROM tasks WHERE status = 'queued' ORDER BY id LIMIT 1"
+            "SELECT * FROM tasks WHERE status = 'queued' ORDER BY queue_order, id LIMIT 1"
         ).fetchone()
         return dict(row) if row else None
 
     def reset_running(self) -> int:
-        """进程重启后，把所有 running 任务退回队列，保留 stage 作为恢复点。"""
-        cur = self.conn.execute(
-            "UPDATE tasks SET status = 'queued', updated_at = ? WHERE status = 'running'",
-            (now(),),
-        )
+        """重启后将运行中任务放回就绪队列原位置，保留已保存的阶段检查点。"""
+        rows = self.conn.execute(
+            "SELECT id FROM tasks WHERE status = 'running' ORDER BY id"
+        ).fetchall()
+        for row in rows:
+            self.conn.execute(
+                "UPDATE tasks SET status = 'queued', retry_at = NULL, updated_at = ?"
+                " WHERE id = ?",
+                (now(), row["id"]),
+            )
         self.conn.commit()
-        return cur.rowcount
+        return len(rows)
+
+    def promote_due_retries(self) -> int:
+        """将到期任务重新放到就绪队列尾部。"""
+        due = self.conn.execute(
+            "SELECT id FROM tasks WHERE status = 'retry_wait' AND retry_at <= ?"
+            " ORDER BY retry_at, id",
+            (now(),),
+        ).fetchall()
+        for row in due:
+            self.conn.execute(
+                "UPDATE tasks SET status = 'queued', retry_at = NULL, error = NULL,"
+                " queue_order = ?, updated_at = ? WHERE id = ?",
+                (self._next_queue_order(), now(), row["id"]),
+            )
+        self.conn.commit()
+        return len(due)
+
+    def next_retry_at(self):
+        row = self.conn.execute(
+            "SELECT MIN(retry_at) FROM tasks WHERE status = 'retry_wait'"
+        ).fetchone()
+        return row[0] if row and row[0] else None
 
     def set_result(self, task_id: int, result_path: str):
         self.conn.execute(
@@ -130,7 +205,7 @@ class Store:
         self.conn.execute("DELETE FROM chunks WHERE task_id = ?", (task_id,))
         self.conn.executemany(
             "INSERT INTO chunks(task_id, idx, text) VALUES (?, ?, ?)",
-            [(task_id, i, t) for i, t in enumerate(texts)],
+            [(task_id, index, text) for index, text in enumerate(texts)],
         )
         self.conn.commit()
 
@@ -138,7 +213,21 @@ class Store:
         rows = self.conn.execute(
             "SELECT * FROM chunks WHERE task_id = ? ORDER BY idx", (task_id,)
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(row) for row in rows]
+
+    def chunk_progress(self, task_id: int):
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS total,"
+            " SUM(CASE WHEN summary IS NOT NULL THEN 1 ELSE 0 END) AS summarized,"
+            " SUM(CASE WHEN questions IS NOT NULL THEN 1 ELSE 0 END) AS questioned"
+            " FROM chunks WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        return {
+            "total": row["total"],
+            "summarized": row["summarized"] or 0,
+            "questioned": row["questioned"] or 0,
+        }
 
     def set_chunk_summary(self, task_id: int, idx: int, summary: str):
         self.conn.execute(
@@ -173,7 +262,7 @@ class Store:
                 "SELECT * FROM events WHERE task_id = ? ORDER BY id DESC LIMIT ?",
                 (task_id, limit),
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(row) for row in rows]
 
     def checkpoint(self, task_id: int, stage: str, payload=None):
         self.conn.execute(

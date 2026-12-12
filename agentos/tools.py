@@ -1,6 +1,6 @@
 """工具运行层：统一封装文档读取、模型调用与结果写入。
 
-所有工具调用都会记录到运行日志，并支持超时、重试与故障注入。
+工具调用记录运行日志，并支持超时、重试、输入版本校验和故障注入。
 """
 
 import os
@@ -10,11 +10,15 @@ import threading
 import time
 
 from . import config
-from .pdf import ExtractError, extract_text
+from .pdf import ExtractError, extract_text, hash_file
 
 
 class ToolError(Exception):
     pass
+
+
+class RetryableToolError(ToolError):
+    """模型暂时不可用，允许调度器稍后重新执行当前任务。"""
 
 
 class ToolTimeout(ToolError):
@@ -45,20 +49,26 @@ class ToolRuntime:
         self.store = store
         self.model = model
         self.timeout = config.MODEL_TIMEOUT if timeout is None else timeout
-        self.max_retries = config.MAX_RETRIES if max_retries is None else max_retries
+        retries = config.MAX_RETRIES if max_retries is None else max_retries
+        self.max_retries = max(1, retries)
         self.successful_calls = 0
         self._attempts = 0
 
     # ---------- 文档读取 ----------
     def read_document(self, task) -> str:
-        """只允许读取已登记任务的文件，避免任意路径访问。"""
+        """只读取已登记任务的文件，并确认处理期间文件版本未变化。"""
         task_path = os.path.realpath(task["path"])
         if not os.path.isfile(task_path):
             raise ToolError(f"文件不存在: {task_path}")
+        expected_hash = task["content_hash"]
+        if hash_file(task_path) != expected_hash:
+            raise ToolError("文档自提交后已发生变化，请重新提交当前版本")
         try:
             text = extract_text(task_path)
         except ExtractError as exc:
             raise ToolError(str(exc)) from exc
+        if hash_file(task_path) != expected_hash:
+            raise ToolError("读取期间文档内容发生变化，任务已停止，请重新提交")
         if not text.strip():
             raise ToolError("文档内容为空")
         self.store.add_event(task["id"], f"读取文档成功，共 {len(text)} 字符")
@@ -79,14 +89,18 @@ class ToolRuntime:
                 result = _run_with_timeout(
                     lambda: self.model.complete(system, user), self.timeout
                 )
-            except Exception as exc:  # noqa: BLE001 - 统一按可重试错误处理
+                if not isinstance(result, str) or not result.strip():
+                    raise ToolError("模型返回了空结果")
+            except Exception as exc:  # noqa: BLE001 - 模型错误按暂时性故障处理
                 last_error = exc
                 self.store.add_event(
                     task_id,
                     f"模型调用失败（{label}，第 {attempt}/{self.max_retries} 次）：{exc}",
                     level="warn",
                 )
-                self.store.update_task(task_id, retry_count=self._retry_count(task_id) + 1)
+                task = self.store.get_task(task_id)
+                retry_count = int(task["retry_count"]) if task else 0
+                self.store.update_task(task_id, retry_count=retry_count + 1)
                 if attempt < self.max_retries:
                     time.sleep(0.2)
                 continue
@@ -95,11 +109,7 @@ class ToolRuntime:
                 task_id, f"模型调用成功（{label}，第 {attempt} 次）", kind="model_call"
             )
             return result
-        raise ToolError(f"模型调用失败且重试耗尽：{last_error}")
-
-    def _retry_count(self, task_id: int) -> int:
-        task = self.store.get_task(task_id)
-        return int(task["retry_count"]) if task else 0
+        raise RetryableToolError(f"模型调用失败且本轮重试耗尽：{last_error}")
 
     def check_crash(self):
         """故障注入：第 N 次成功调用且结果已持久化后，强制杀死进程。"""
@@ -112,12 +122,14 @@ class ToolRuntime:
         """先写临时文件再原子替换，避免崩溃产生半截报告。"""
         directory = os.path.dirname(os.path.abspath(path))
         os.makedirs(directory, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".tmp_report_", suffix=".md")
+        fd, tmp_path = tempfile.mkstemp(
+            dir=directory, prefix=".tmp_report_", suffix=".md"
+        )
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(content)
-                f.flush()
-                os.fsync(f.fileno())
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                file.write(content)
+                file.flush()
+                os.fsync(file.fileno())
             os.replace(tmp_path, path)
         except BaseException:
             if os.path.exists(tmp_path):
