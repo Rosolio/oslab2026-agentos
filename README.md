@@ -9,7 +9,7 @@
 在 Windows PowerShell 中进入项目目录：
 
 ```powershell
-cd "E:\大三上\操作系统设计与实现\AgentOS-fork"
+cd "E:\AgentOS"
 ```
 
 使用本地规则模型处理资料，无需 API Key：
