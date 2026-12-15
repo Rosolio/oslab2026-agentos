@@ -4,11 +4,11 @@ import os
 import queue
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from . import config
-from .model import build_model
+from .model import DeepSeekModel, build_model
 from .pdf import hash_file
 from .runtime import AgentRuntime
 from .scheduler import Scheduler
@@ -37,14 +37,19 @@ class AgentOSApp:
     def __init__(self, root):
         self.root = root
         self.root.title("AgentOS 课程资料整理")
-        self.root.geometry("1120x740")
-        self.root.minsize(850, 560)
+        self.root.geometry("1240x820")
+        self.root.minsize(960, 640)
 
         self.store = Store(config.DB_PATH)
         self.ui_events = queue.Queue()
         self.worker = None
         self.selected_task_id = None
         self.visible_event_ids = ()
+        self.metric_vars = {
+            key: tk.StringVar(value="0")
+            for key in ("all", "active", "done", "failed")
+        }
+        self.log_title = tk.StringVar(value="任务运行记录")
 
         self._configure_style()
         self._build_layout()
@@ -55,75 +60,103 @@ class AgentOSApp:
 
     def _configure_style(self):
         style = ttk.Style(self.root)
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
-        style.configure("Treeview", rowheight=28, font=("Microsoft YaHei UI", 9))
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+        self.root.configure(bg="#F3F6FA")
+        style.configure("TFrame", background="#F3F6FA")
+        style.configure("Card.TFrame", background="#FFFFFF", borderwidth=1,
+                        relief="solid", bordercolor="#E3E9F1")
+        style.configure("TLabel", background="#F3F6FA", foreground="#243247",
+                        font=("Microsoft YaHei UI", 9))
+        style.configure("Card.TLabel", background="#FFFFFF", foreground="#243247",
+                        font=("Microsoft YaHei UI", 9))
+        style.configure("Section.TLabel", background="#FFFFFF", foreground="#17263C",
+                        font=("Microsoft YaHei UI", 11, "bold"))
+        style.configure("Muted.TLabel", background="#FFFFFF", foreground="#7A8798",
+                        font=("Microsoft YaHei UI", 9))
+        style.configure("Treeview", rowheight=34, font=("Microsoft YaHei UI", 9),
+                        background="#FFFFFF", fieldbackground="#FFFFFF",
+                        foreground="#27364A", borderwidth=0)
         style.configure(
-            "Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold")
+            "Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"),
+            background="#F1F5F9", foreground="#58677A", padding=(8, 10),
         )
-        style.configure("Toolbar.TButton", padding=(12, 7))
+        style.map("Treeview", background=[("selected", "#DDEBFF")],
+                  foreground=[("selected", "#173B69")])
+        style.map("Treeview.Heading", background=[("active", "#E8EEF6")])
+        style.configure("Toolbar.TButton", padding=(13, 9), font=("Microsoft YaHei UI", 9))
+        style.configure("Primary.TButton", padding=(15, 9), font=("Microsoft YaHei UI", 9, "bold"),
+                        background="#2563EB", foreground="#FFFFFF", borderwidth=0)
+        style.map("Primary.TButton", background=[("active", "#1D4ED8"),
+                                                   ("disabled", "#AABBD4")],
+                  foreground=[("disabled", "#F4F7FB")])
+        style.configure("Secondary.TButton", padding=(12, 9), background="#FFFFFF",
+                        foreground="#34445A", bordercolor="#D9E1EB")
+        style.map("Secondary.TButton", background=[("active", "#F0F5FB")])
+        style.configure("Danger.TButton", padding=(12, 9), background="#FFFFFF",
+                        foreground="#B54747", bordercolor="#E8D9D9")
+        style.map("Danger.TButton", background=[("active", "#FFF1F1")])
 
     def _build_layout(self):
         self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(1, weight=1)
+        self.root.rowconfigure(3, weight=1)
 
-        toolbar = ttk.Frame(self.root, padding=(14, 12, 14, 8))
-        toolbar.grid(row=0, column=0, sticky="ew")
+        hero = tk.Frame(self.root, bg="#14263F", height=106)
+        hero.grid(row=0, column=0, sticky="ew")
+        hero.grid_propagate(False)
+        hero.columnconfigure(0, weight=1)
+        tk.Label(hero, text="AgentOS", bg="#14263F", fg="#FFFFFF",
+                 font=("Segoe UI", 22, "bold")).grid(row=0, column=0, sticky="sw",
+                                                       padx=24, pady=(18, 0))
+        tk.Label(hero, text="课程资料整理与任务调度", bg="#14263F", fg="#B9C8DB",
+                 font=("Microsoft YaHei UI", 10)).grid(row=1, column=0, sticky="nw",
+                                                         padx=26, pady=(1, 15))
+        tk.Label(hero, text="单机工作台  ·  SQLite 持久化", bg="#203754", fg="#D5E2F1",
+                 font=("Microsoft YaHei UI", 9), padx=13, pady=7).grid(
+                     row=0, column=1, rowspan=2, sticky="e", padx=24)
+
+        toolbar = ttk.Frame(self.root, style="Card.TFrame", padding=(16, 12))
+        toolbar.grid(row=1, column=0, sticky="ew", padx=18, pady=(14, 10))
         toolbar.columnconfigure(5, weight=1)
-
-        self.add_button = ttk.Button(
-            toolbar,
-            text="添加资料",
-            style="Toolbar.TButton",
-            command=self._choose_files,
-        )
+        self.add_button = ttk.Button(toolbar, text="＋  添加资料", style="Primary.TButton",
+                                     command=self._choose_files)
         self.add_button.grid(row=0, column=0, padx=(0, 8))
-
-        self.run_button = ttk.Button(
-            toolbar,
-            text="处理队列",
-            style="Toolbar.TButton",
-            command=self._run_queue,
-        )
+        self.run_button = ttk.Button(toolbar, text="▶  处理队列", style="Secondary.TButton",
+                                     command=self._run_queue)
         self.run_button.grid(row=0, column=1, padx=(0, 8))
-
-        ttk.Button(
-            toolbar,
-            text="查看报告",
-            style="Toolbar.TButton",
-            command=self._open_report,
-        ).grid(row=0, column=2, padx=(0, 8))
-
-        ttk.Button(
-            toolbar,
-            text="删除任务",
-            style="Toolbar.TButton",
-            command=self._delete_selected_task,
-        ).grid(row=0, column=3, padx=(0, 8))
-
-        ttk.Button(
-            toolbar,
-            text="刷新",
-            style="Toolbar.TButton",
-            command=self._refresh_tasks,
-        ).grid(row=0, column=4)
-
+        ttk.Button(toolbar, text="▤  查看报告", style="Secondary.TButton",
+                   command=self._open_report).grid(row=0, column=2, padx=(0, 8))
+        ttk.Button(toolbar, text="删除任务", style="Danger.TButton",
+                   command=self._delete_selected_task).grid(row=0, column=3, padx=(0, 8))
+        ttk.Button(toolbar, text="刷新", style="Secondary.TButton",
+                   command=self._refresh_tasks).grid(row=0, column=4)
         self.activity = tk.StringVar(value="就绪")
-        ttk.Label(toolbar, textvariable=self.activity, anchor="e").grid(
-            row=0, column=5, sticky="e", padx=(12, 0)
-        )
+        ttk.Label(toolbar, textvariable=self.activity, style="Muted.TLabel", anchor="e").grid(
+            row=0, column=5, sticky="e", padx=(12, 2))
 
-        content = ttk.Frame(self.root, padding=(14, 0, 14, 10))
-        content.grid(row=1, column=0, sticky="nsew")
-        content.columnconfigure(0, weight=1)
-        content.rowconfigure(1, weight=3)
-        content.rowconfigure(4, weight=2)
+        metrics = ttk.Frame(self.root, padding=(18, 0))
+        metrics.grid(row=2, column=0, sticky="ew", pady=(0, 12))
+        for column in range(4):
+            metrics.columnconfigure(column, weight=1, uniform="metric")
+        self._metric_card(metrics, 0, "全部任务", self.metric_vars["all"], "#2563EB")
+        self._metric_card(metrics, 1, "处理中", self.metric_vars["active"], "#D28A22")
+        self._metric_card(metrics, 2, "已完成", self.metric_vars["done"], "#23856D")
+        self._metric_card(metrics, 3, "失败", self.metric_vars["failed"], "#C34D4D")
 
-        ttk.Label(content, text="任务", font=("Microsoft YaHei UI", 11, "bold")).grid(
-            row=0, column=0, sticky="w", pady=(2, 7)
-        )
+        content = ttk.Panedwindow(self.root, orient="vertical")
+        content.grid(row=3, column=0, sticky="nsew", padx=18, pady=(0, 12))
 
-        table_frame = ttk.Frame(content)
+        task_card = ttk.Frame(content, style="Card.TFrame", padding=(14, 12))
+        task_card.columnconfigure(0, weight=1)
+        task_card.rowconfigure(1, weight=1)
+        title_row = ttk.Frame(task_card, style="Card.TFrame")
+        title_row.grid(row=0, column=0, sticky="ew", pady=(0, 9))
+        title_row.columnconfigure(0, weight=1)
+        ttk.Label(title_row, text="任务队列", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(title_row, text="按入队顺序进入，分块轮转执行", style="Muted.TLabel").grid(
+            row=0, column=1, sticky="e")
+
+        table_frame = ttk.Frame(task_card, style="Card.TFrame")
         table_frame.grid(row=1, column=0, sticky="nsew")
         table_frame.columnconfigure(0, weight=1)
         table_frame.rowconfigure(0, weight=1)
@@ -137,16 +170,18 @@ class AgentOSApp:
         )
         headings = {
             "id": ("编号", 58, "center"),
-            "title": ("资料", 300, "w"),
-            "status": ("状态", 95, "center"),
-            "stage": ("阶段", 110, "center"),
+            "title": ("资料名称", 330, "w"),
+            "status": ("状态", 100, "center"),
+            "stage": ("当前阶段", 120, "center"),
             "summary": ("摘要进度", 105, "center"),
-            "questions": ("复习题进度", 110, "center"),
-            "retry": ("模型失败/任务重试", 145, "center"),
+            "questions": ("复习题进度", 115, "center"),
+            "retry": ("调用失败 / 重试", 135, "center"),
         }
         for key, (label, width, anchor) in headings.items():
             self.tasks.heading(key, text=label)
-            self.tasks.column(key, width=width, minwidth=48, anchor=anchor)
+            self.tasks.column(key, width=width, minwidth=56, anchor=anchor,
+                              stretch=(key == "title"))
+        self.tasks.tag_configure("odd", background="#F8FAFD")
 
         scrollbar = ttk.Scrollbar(
             table_frame, orient="vertical", command=self.tasks.yview
@@ -157,24 +192,39 @@ class AgentOSApp:
         self.tasks.bind("<<TreeviewSelect>>", self._on_task_selected)
         self.tasks.bind("<Double-1>", lambda _event: self._open_report())
 
-        ttk.Separator(content).grid(row=2, column=0, sticky="ew", pady=12)
-        ttk.Label(
-            content, text="运行日志", font=("Microsoft YaHei UI", 11, "bold")
-        ).grid(row=3, column=0, sticky="w", pady=(0, 7))
+        log_card = ttk.Frame(content, style="Card.TFrame", padding=(14, 11))
+        log_card.columnconfigure(0, weight=1)
+        log_card.rowconfigure(1, weight=1)
+        ttk.Label(log_card, textvariable=self.log_title, style="Section.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 7))
 
         self.log_view = ScrolledText(
-            content,
-            height=9,
+            log_card,
+            height=8,
             wrap="word",
             font=("Consolas", 9),
             state="disabled",
-            borderwidth=1,
-            relief="solid",
+            borderwidth=0,
+            relief="flat",
+            background="#F8FAFD",
+            foreground="#34445A",
+            insertbackground="#34445A",
+            padx=12,
+            pady=10,
         )
-        self.log_view.grid(row=4, column=0, sticky="nsew")
+        self.log_view.grid(row=1, column=0, sticky="nsew")
+        self.log_view.tag_configure("info", foreground="#52647A")
+        self.log_view.tag_configure("warn", foreground="#A96A14")
+        self.log_view.tag_configure("error", foreground="#B33B3B")
+        self.log_view.tag_configure("time", foreground="#8996A6")
+        self.log_view.configure(state="normal")
+        self.log_view.insert("end", "选择一个任务查看运行日志和错误信息。", "info")
+        self.log_view.configure(state="disabled")
+        content.add(task_card, weight=3)
+        content.add(log_card, weight=2)
 
-        footer = ttk.Frame(self.root, padding=(14, 0, 14, 10))
-        footer.grid(row=2, column=0, sticky="ew")
+        footer = ttk.Frame(self.root, padding=(20, 0, 20, 12))
+        footer.grid(row=4, column=0, sticky="ew")
         ttk.Label(
             footer,
             text=(
@@ -183,6 +233,17 @@ class AgentOSApp:
             ),
             foreground="#5A6675",
         ).pack(side="left", fill="x", expand=True)
+
+    def _metric_card(self, parent, column, title, variable, accent):
+        card = ttk.Frame(parent, style="Card.TFrame", padding=(14, 10))
+        card.grid(row=0, column=column, sticky="ew", padx=(0 if column == 0 else 7, 7))
+        card.columnconfigure(1, weight=1)
+        tk.Frame(card, bg=accent, width=4, height=38).grid(row=0, column=0, rowspan=2,
+                                                          sticky="ns", padx=(0, 12))
+        ttk.Label(card, text=title, style="Muted.TLabel").grid(row=0, column=1, sticky="w")
+        ttk.Label(card, textvariable=variable, style="Card.TLabel",
+                  font=("Segoe UI", 19, "bold"), foreground=accent).grid(
+                      row=1, column=1, sticky="w", pady=(1, 0))
 
     def _choose_files(self):
         paths = filedialog.askopenfilenames(
@@ -229,17 +290,40 @@ class AgentOSApp:
         if self.worker and self.worker.is_alive():
             return
 
+        api_key = None
+        if os.environ.get("AGENTOS_MODEL", "local").lower() == "deepseek":
+            api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+            if not api_key:
+                api_key = simpledialog.askstring(
+                    "DeepSeek API Key",
+                    "请输入 DeepSeek API Key。密钥只在本次运行期间保存在内存中。",
+                    show="*",
+                    parent=self.root,
+                )
+                if not api_key or not api_key.strip():
+                    self.activity.set("已取消运行，未输入 DeepSeek API Key")
+                    return
+                api_key = api_key.strip()
+
         self.run_button.configure(state="disabled")
         self.activity.set("正在处理队列")
-        self.worker = threading.Thread(target=self._run_queue_worker, daemon=True)
+        self.worker = threading.Thread(
+            target=self._run_queue_worker, args=(api_key,), daemon=True
+        )
         self.worker.start()
 
-    def _run_queue_worker(self):
+    def _run_queue_worker(self, api_key=None):
         worker_store = None
         try:
             worker_store = Store(config.DB_PATH)
+            model = build_model(api_key=api_key, prompt_for_key=False)
+            if isinstance(model, DeepSeekModel):
+                self.ui_events.put(("status", "正在验证 DeepSeek API Key…"))
+                model.validate_credentials()
+                self.ui_events.put(("status", "DeepSeek API Key 验证通过，开始处理队列"))
             runtime = AgentRuntime(
-                worker_store, ToolRuntime(worker_store, build_model())
+                worker_store,
+                ToolRuntime(worker_store, model),
             )
             executed = Scheduler(worker_store, runtime).run()
             self.ui_events.put(("complete", executed))
@@ -254,9 +338,11 @@ class AgentOSApp:
             while True:
                 event, value = self.ui_events.get_nowait()
                 if event == "complete":
-                    self.activity.set(f"本轮执行 {value} 次任务运行")
+                    self.activity.set(f"本轮执行 {value} 个时间片")
                     self.run_button.configure(state="normal")
                     self._refresh_tasks()
+                elif event == "status":
+                    self.activity.set(value)
                 elif event == "error":
                     self.activity.set("调度发生错误")
                     self.run_button.configure(state="normal")
@@ -268,6 +354,15 @@ class AgentOSApp:
     def _refresh_tasks(self):
         selected = self._selected_task_id()
         tasks = self.store.list_tasks()
+        counts = {status: 0 for status in STATUS_LABELS}
+        for task in tasks:
+            counts[task["status"]] = counts.get(task["status"], 0) + 1
+        self.metric_vars["all"].set(str(len(tasks)))
+        self.metric_vars["active"].set(
+            str(counts["queued"] + counts["running"] + counts["retry_wait"])
+        )
+        self.metric_vars["done"].set(str(counts["done"]))
+        self.metric_vars["failed"].set(str(counts["failed"]))
         current_ids = {str(task["id"]) for task in tasks}
         for item_id in self.tasks.get_children():
             if item_id not in current_ids:
@@ -296,9 +391,11 @@ class AgentOSApp:
             )
             item_id = str(task["id"])
             if self.tasks.exists(item_id):
-                self.tasks.item(item_id, values=values)
+                self.tasks.item(item_id, values=values,
+                                tags=("odd",) if task["id"] % 2 else ())
             else:
-                self.tasks.insert("", "end", iid=item_id, values=values)
+                self.tasks.insert("", "end", iid=item_id, values=values,
+                                  tags=("odd",) if task["id"] % 2 else ())
 
         if selected and self.tasks.exists(str(selected)):
             self.tasks.selection_set(str(selected))
@@ -326,19 +423,22 @@ class AgentOSApp:
 
         self.selected_task_id = task_id
         self.visible_event_ids = event_ids
-        lines = []
+        task = self.store.get_task(task_id)
+        self.log_title.set(f"任務 #{task_id} 运行记录 · {task['title']}" if task else "任务运行记录")
         for event in reversed(events):
             timestamp = event["created_at"].replace("T", " ")
-            lines.append(
-                f"{timestamp}  {event['level'].upper():<5}  {event['message']}"
-            )
-        task = self.store.get_task(task_id)
-        if task and task["error"]:
-            lines.append(f"\n错误信息  {task['error']}")
-
         self.log_view.configure(state="normal")
         self.log_view.delete("1.0", "end")
-        self.log_view.insert("1.0", "\n".join(lines) or "该任务暂无运行日志。")
+        if not events:
+            self.log_view.insert("end", "该任务暂无运行记录。", "info")
+        for event in reversed(events):
+            timestamp = event["created_at"].replace("T", " ")
+            level = event["level"].lower()
+            line = f"{timestamp}  {level.upper():<5}  {event['message']}\n"
+            self.log_view.insert("end", line, level if level in {"warn", "error"} else "info")
+        if task and task["error"]:
+            self.log_view.insert("end", f"\n错误信息  {task['error']}\n", "error")
+        self.log_view.see("end")
         self.log_view.configure(state="disabled")
 
     def _open_report(self):
@@ -392,8 +492,10 @@ class AgentOSApp:
 
         self.selected_task_id = None
         self.visible_event_ids = ()
+        self.log_title.set("任务运行记录")
         self.log_view.configure(state="normal")
         self.log_view.delete("1.0", "end")
+        self.log_view.insert("end", "选择一个任务查看运行日志和错误信息。", "info")
         self.log_view.configure(state="disabled")
         self.activity.set(f"已删除任务 #{task_id}")
         self._refresh_tasks()

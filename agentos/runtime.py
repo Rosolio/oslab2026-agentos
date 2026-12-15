@@ -1,7 +1,4 @@
-"""Agent Runtime：按任务状态机驱动文档提取、摘要、出题和保存。
-
-阶段结果写入 SQLite；重启后从最后一个已保存检查点继续。
-"""
+"""Agent Runtime：每个执行时间片最多处理一个文本块结果。"""
 
 import os
 import re
@@ -38,7 +35,7 @@ class AgentRuntime:
         task_id = task["id"]
         self.store.update_task(task_id, status="running", retry_at=None)
         self.store.add_event(
-            task_id, f"开始执行任务：{task['title']}（阶段 {task['stage']}）"
+            task_id, f"任务获得执行时间片：{task['title']}（阶段 {task['stage']}）"
         )
 
         try:
@@ -50,9 +47,11 @@ class AgentRuntime:
                 if stage == "extract":
                     self._extract(task)
                 elif stage == "summarize":
-                    self._summarize(task)
+                    if self._summarize_one(task):
+                        return self.store.get_task(task_id)
                 elif stage == "questions":
-                    self._questions(task)
+                    if self._questions_one(task):
+                        return self.store.get_task(task_id)
                 elif stage == "write":
                     self._write(task)
                 elif stage == "done":
@@ -114,7 +113,7 @@ class AgentRuntime:
             task_id, "extract", {"chunks": len(self.store.get_chunks(task_id))}
         )
 
-    def _summarize(self, task):
+    def _summarize_one(self, task):
         task_id = task["id"]
         for chunk in self.store.get_chunks(task_id):
             if chunk["summary"]:
@@ -125,13 +124,15 @@ class AgentRuntime:
                 chunk["text"],
                 label=f"摘要/第{chunk['idx'] + 1}块",
             )
-            self.store.set_chunk_summary(task_id, chunk["idx"], summary)
-            self.store.checkpoint(task_id, "summarize", {"chunk": chunk["idx"]})
+            self.tools.check_crash_before_chunk_commit()
+            self.store.save_chunk_result(task_id, chunk["idx"], "summary", summary)
             self.tools.check_crash()
-        self.store.update_task(task_id, stage="questions")
+            return True
+        self.store.update_task(task_id, stage="questions", status="running")
         self.store.add_event(task_id, "所有分块摘要完成")
+        return False
 
-    def _questions(self, task):
+    def _questions_one(self, task):
         task_id = task["id"]
         for chunk in self.store.get_chunks(task_id):
             if chunk["questions"]:
@@ -142,11 +143,13 @@ class AgentRuntime:
                 chunk["text"],
                 label=f"复习题/第{chunk['idx'] + 1}块",
             )
-            self.store.set_chunk_questions(task_id, chunk["idx"], questions)
-            self.store.checkpoint(task_id, "questions", {"chunk": chunk["idx"]})
+            self.tools.check_crash_before_chunk_commit()
+            self.store.save_chunk_result(task_id, chunk["idx"], "questions", questions)
             self.tools.check_crash()
-        self.store.update_task(task_id, stage="write")
+            return True
+        self.store.update_task(task_id, stage="write", status="running")
         self.store.add_event(task_id, "所有分块复习题完成")
+        return False
 
     def _write(self, task):
         task_id = task["id"]

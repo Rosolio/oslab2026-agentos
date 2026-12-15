@@ -1,13 +1,17 @@
 """模型接口。
 
-第一版只暴露一个 `complete(system, user) -> str` 接口：
+模型后端统一暴露 `complete(system, user) -> str` 接口：
 - LocalModel：离线、确定性的抽取式实现，方便无网络演示与故障实验。
 - AnthropicModel：通过官方 Anthropic SDK 调用 Claude，设置 AGENTOS_MODEL=anthropic 启用。
+- DeepSeekModel：通过 DeepSeek Chat Completions API 生成内容。
 """
 
+import json
 import os
 import re
 import time
+import urllib.error
+import urllib.request
 
 SYSTEM_SUMMARY = (
     "你是课程资料整理助手。请用不超过 150 字提炼给定课程文本的要点，"
@@ -100,10 +104,112 @@ class AnthropicModel:
         return "".join(block.text for block in response.content if block.type == "text")
 
 
-def build_model():
+class DeepSeekModel:
+    """DeepSeek OpenAI-compatible chat completions backend."""
+
+    API_URL = "https://api.deepseek.com/chat/completions"
+
+    def __init__(self, api_key: str, model_id: str = None, timeout: float = 60):
+        if not api_key:
+            raise ValueError("使用 DeepSeek 时必须提供 API Key")
+        self.api_key = api_key
+        self.model_id = model_id or os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
+        self.timeout = timeout
+
+    def __getstate__(self):
+        # ToolRuntime runs model calls in a child process. The key is copied only
+        # through process memory and is never written to the task database.
+        return {
+            "api_key": self.api_key,
+            "model_id": self.model_id,
+            "timeout": self.timeout,
+        }
+
+    def __setstate__(self, state):
+        self.__init__(**state)
+
+    def validate_credentials(self):
+        """Check the API key with the model-list endpoint without sending document text."""
+        request = urllib.request.Request(
+            "https://api.deepseek.com/models",
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:1000]
+            if exc.code in {401, 403}:
+                raise RuntimeError(
+                    "DeepSeek API Key 无效或无权访问。请检查完整密钥后重试。"
+                ) from exc
+            raise RuntimeError(
+                f"DeepSeek API 验证失败（HTTP {exc.code}）：{detail}"
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"无法连接 DeepSeek API：{exc.reason}") from exc
+
+        if not isinstance(payload.get("data"), list):
+            raise RuntimeError("DeepSeek API 验证响应格式异常")
+        return True
+
+    def complete(self, system: str, user: str) -> str:
+        body = json.dumps(
+            {
+                "model": self.model_id,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "temperature": 0.2,
+                "stream": False,
+            }
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            self.API_URL,
+            data=body,
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:1000]
+            raise RuntimeError(
+                f"DeepSeek API 请求失败（HTTP {exc.code}）：{detail}"
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"无法连接 DeepSeek API：{exc.reason}") from exc
+        except (TimeoutError, OSError) as exc:
+            raise RuntimeError(f"DeepSeek API 网络请求失败：{exc}") from exc
+
+        try:
+            content = payload["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise RuntimeError("DeepSeek API 返回内容格式异常") from exc
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError("DeepSeek API 返回了空内容")
+        return content.strip()
+
+
+def build_model(api_key: str = None, prompt_for_key: bool = True):
     kind = os.environ.get("AGENTOS_MODEL", "local").lower()
     if kind == "anthropic":
         return AnthropicModel()
+    if kind == "deepseek":
+        key = api_key or os.environ.get("DEEPSEEK_API_KEY", "").strip()
+        if not key and prompt_for_key:
+            from getpass import getpass
+
+            key = getpass("请输入 DeepSeek API Key（输入不会显示）: ").strip()
+        if not key:
+            raise ValueError("没有输入 DeepSeek API Key，已取消任务处理")
+        return DeepSeekModel(key)
     if kind != "local":
-        raise ValueError(f"未知的模型后端: {kind}（可选 local / anthropic）")
+        raise ValueError(f"未知的模型后端: {kind}（可选 local / anthropic / deepseek）")
     return LocalModel()

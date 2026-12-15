@@ -185,6 +185,47 @@ class Store:
         ).fetchone()
         return dict(row) if row else None
 
+    def save_chunk_result(self, task_id: int, idx: int, result_kind: str, value: str):
+        """原子保存分块结果、完成检查点，并把任务排到就绪队列尾部。"""
+        columns = {"summary": "summary", "questions": "questions"}
+        if result_kind not in columns:
+            raise ValueError(f"未知分块结果类型: {result_kind}")
+        column = columns[result_kind]
+        ts = now()
+        label = "摘要" if result_kind == "summary" else "复习题"
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            cur = self.conn.execute(
+                f"UPDATE chunks SET {column} = ? WHERE task_id = ? AND idx = ?",
+                (value, task_id, idx),
+            )
+            if cur.rowcount != 1:
+                raise ValueError(f"找不到任务 #{task_id} 的第 {idx + 1} 块")
+            payload = json.dumps(
+                {"chunk": idx, "result": result_kind}, ensure_ascii=False
+            )
+            self.conn.execute(
+                "INSERT INTO checkpoints(task_id, stage, payload, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (task_id, result_kind, payload, ts),
+            )
+            cur = self.conn.execute(
+                "UPDATE tasks SET status = 'queued', queue_order = ?, updated_at = ?"
+                " WHERE id = ? AND status = 'running'",
+                (self._next_queue_order(), ts, task_id),
+            )
+            if cur.rowcount != 1:
+                raise ValueError(f"任务 #{task_id} 已不处于运行状态，无法保存分块")
+            self.conn.execute(
+                "INSERT INTO events(task_id, kind, level, message, created_at)"
+                " VALUES (?, 'chunk_complete', 'info', ?, ?)",
+                (task_id, f"第 {idx + 1} 块{label}已保存，任务让出执行槽", ts),
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
     def reset_running(self) -> int:
         """重启后将运行中任务放回就绪队列原位置，保留已保存的阶段检查点。"""
         rows = self.conn.execute(

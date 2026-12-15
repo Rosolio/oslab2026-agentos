@@ -16,10 +16,10 @@ import sys
 import time
 
 from . import config
-from .model import build_model
+from .model import DeepSeekModel, build_model
 from .pdf import hash_file
 from .runtime import AgentRuntime
-from .scheduler import Scheduler
+from .scheduler import Scheduler, SchedulerLockError
 from .store import Store
 from .tools import ToolRuntime
 
@@ -29,6 +29,13 @@ SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md"}
 
 def _build_runtime(store):
     return AgentRuntime(store, ToolRuntime(store, build_model()))
+
+
+def _validate_model(model):
+    if isinstance(model, DeepSeekModel):
+        print("正在验证 DeepSeek API Key…")
+        model.validate_credentials()
+        print("DeepSeek API Key 验证通过。")
 
 
 def cmd_submit(args) -> int:
@@ -58,9 +65,15 @@ def cmd_submit(args) -> int:
 
 def cmd_run(args) -> int:
     store = Store(config.DB_PATH)
-    scheduler = Scheduler(store, _build_runtime(store))
-    executed = scheduler.run(limit=args.limit)
-    print(f"调度结束，本次执行 {executed} 次任务运行。")
+    try:
+        runtime = _build_runtime(store)
+        _validate_model(runtime.tools.model)
+        scheduler = Scheduler(store, runtime)
+        executed = scheduler.run(limit=args.limit)
+    except (SchedulerLockError, ValueError, RuntimeError) as exc:
+        print(f"[错误] {exc}")
+        return 2
+    print(f"调度结束，本次执行 {executed} 个时间片。")
     return 0
 
 
@@ -74,7 +87,13 @@ def cmd_watch(args) -> int:
         return 2
 
     store = Store(config.DB_PATH)
-    scheduler = Scheduler(store, _build_runtime(store))
+    try:
+        runtime = _build_runtime(store)
+        _validate_model(runtime.tools.model)
+        scheduler = Scheduler(store, runtime)
+    except (ValueError, RuntimeError) as exc:
+        print(f"[错误] {exc}")
+        return 2
     observations = {}
     submitted_signatures = {}
     print(f"正在监视目录：{folder}")
@@ -125,7 +144,10 @@ def cmd_watch(args) -> int:
                         f"（任务 #{task['id']}，状态 {task['status']}）"
                     )
 
-            scheduler.run(limit=1, wait_for_retry=False)
+            try:
+                scheduler.run(limit=1, wait_for_retry=False)
+            except SchedulerLockError as exc:
+                print(f"[提示] {exc}")
             time.sleep(args.interval)
     except KeyboardInterrupt:
         print("\n已停止目录监视。")
@@ -231,7 +253,7 @@ def build_parser():
     submit.set_defaults(func=cmd_submit)
 
     run = sub.add_parser("run", help="启动调度器并执行队列")
-    run.add_argument("--limit", type=int, default=None, help="本次最多执行的任务次数")
+    run.add_argument("--limit", type=int, default=None, help="本次最多执行的时间片数")
     run.set_defaults(func=cmd_run)
 
     watch = sub.add_parser("watch", help="监视目录并自动提交课程资料")

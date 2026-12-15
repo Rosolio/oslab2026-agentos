@@ -21,6 +21,7 @@ $env:AGENTOS_WORK = Join-Path $testRoot "reports"
 Remove-Item Env:AGENTOS_INJECT_FAILURES -ErrorAction SilentlyContinue
 Remove-Item Env:AGENTOS_INJECT_SLOW -ErrorAction SilentlyContinue
 Remove-Item Env:AGENTOS_CRASH_AFTER_CALLS -ErrorAction SilentlyContinue
+Remove-Item Env:AGENTOS_CRASH_BEFORE_CHUNK_COMMIT -ErrorAction SilentlyContinue
 Remove-Item Env:AGENTOS_TIMEOUT -ErrorAction SilentlyContinue
 Remove-Item Env:AGENTOS_RETRIES -ErrorAction SilentlyContinue
 Remove-Item Env:AGENTOS_TASK_RETRIES -ErrorAction SilentlyContinue
@@ -44,7 +45,7 @@ py -m unittest discover -v
 
 当前测试覆盖模型调用成功、从 GUI 风格后台线程启动隔离进程、超时进程不会迟到写入、删除任务及相关记录，以及运行中任务不能删除。
 
-## 提交、去重和 FIFO
+## 提交、去重和分块轮转
 
 在准备好的 PowerShell 窗口中运行：
 
@@ -63,7 +64,55 @@ py -m agentos logs
 py -m agentos show 1
 ```
 
-预期两个不同内容的资料入队，内容相同的副本被哈希去重。运行后两个任务均完成，报告和分块进度出现在状态中。日志中的任务开始顺序应符合入队顺序。
+预期两个不同内容的资料入队，内容相同的副本被哈希去重。运行后两个任务均完成，报告和分块进度出现在状态中。队列初始按入队顺序选择任务。长文档处理期间，每完成一个摘要块或复习题块就回到队尾，因此其他就绪任务会在它完成前获得时间片。`run --limit 1` 可用于观察单个时间片后的状态。
+
+## 调度器进程锁
+
+用同一个数据库启动一个长时间运行的调度器，再从第二个 PowerShell 窗口尝试启动另一个调度器：
+
+```powershell
+$env:AGENTOS_DB = Join-Path $testRoot "lock.db"
+$env:AGENTOS_WORK = Join-Path $testRoot "lock-reports"
+$env:AGENTOS_INJECT_SLOW = "3"
+$env:AGENTOS_TIMEOUT = "10"
+py -m agentos submit (Join-Path $testRoot "lecture-a.md")
+py -m agentos run
+```
+
+第一个窗口运行期间，在第二个窗口设置相同的 `AGENTOS_DB`，然后运行 `py -m agentos run`。预期第二个调度器提示该数据库已有调度器运行并退出，不会执行启动恢复。第一个调度器结束后，再运行一次命令应可正常取得锁并调度。锁文件 `lock.db.scheduler.lock` 可以保留在磁盘，锁的占用由操作系统管理，进程结束后自动释放。
+
+用故障注入可重复检查事务提交前后的一致性。先让第一个模型调用成功后、结果事务提交前杀死调度器：
+
+```powershell
+$env:AGENTOS_DB = Join-Path $testRoot "atomic-before.db"
+$env:AGENTOS_WORK = Join-Path $testRoot "atomic-before-reports"
+$env:AGENTOS_CRASH_BEFORE_CHUNK_COMMIT = "1"
+py -m agentos submit (Join-Path $testRoot "lecture-a.md")
+py -m agentos run
+py -m agentos status
+py -m agentos logs 1
+```
+
+预期进程被终止，模型调用成功事件存在，但分块结果、完成检查点和让出执行槽事件都不存在。清除注入变量后重启，当前块会重新调用并正常保存：
+
+```powershell
+Remove-Item Env:AGENTOS_CRASH_BEFORE_CHUNK_COMMIT
+py -m agentos run
+```
+
+提交后崩溃使用另一份干净数据库验证：
+
+```powershell
+$env:AGENTOS_DB = Join-Path $testRoot "atomic-after.db"
+$env:AGENTOS_WORK = Join-Path $testRoot "atomic-after-reports"
+$env:AGENTOS_CRASH_AFTER_CALLS = "1"
+py -m agentos submit (Join-Path $testRoot "lecture-a.md")
+py -m agentos run
+py -m agentos status
+py -m agentos logs 1
+```
+
+预期首个分块的结果、完成检查点、完成事件和队列状态已经一并提交，随后进程被终止。清除 `AGENTOS_CRASH_AFTER_CALLS` 并重启后，该块不会重做。两种边界都不会出现完成检查点存在但摘要或复习题为空的状态。
 
 ## GUI
 
@@ -210,6 +259,31 @@ py -m agentos submit (Join-Path $testRoot "broken.pdf")
 预期原失败任务记录消失，同一文件可以再次提交。删除完成任务时，数据库记录会删除，已生成的报告文件会保留。
 
 验证报告文件保留时，可在删除一个已完成任务后用 `Test-Path` 检查它原来的报告路径，例如 `Test-Path (Join-Path $testRoot "failure-isolation-reports\002_report.md")`。
+
+## DeepSeek API 与 PDF OCR
+
+先确保已安装 DeepSeek API Key 可用，并按 README 安装 PyMuPDF、Tesseract 及 `chi_sim`、`eng` 语言数据。检查语言包：
+
+```powershell
+tesseract --list-langs
+```
+
+在隔离数据库中用 DeepSeek 和 OCR 处理这份 PDF：
+
+```powershell
+$env:AGENTOS_MODEL = "deepseek"
+$env:AGENTOS_DB = Join-Path $testRoot "deepseek.db"
+$env:AGENTOS_WORK = Join-Path $testRoot "deepseek-reports"
+py -m agentos status
+py -m agentos submit "E:/大三上/嵌入式系统概论/Lectures/Fall_Detection_projects_vscode_wokwi实验过程参考 (1).pdf"
+py -m agentos run
+py -m agentos status
+py -m agentos logs 1
+```
+
+CLI 会隐藏提示输入 DeepSeek API Key。GUI 模式会弹出掩码输入框。程序先验证 Key，并在终端或 GUI 显示验证状态。通过后，程序在本地解析 PDF，必要时用 Tesseract OCR，再将文本分块发送到 DeepSeek；原始 PDF 不会上传。API 调用需要联网并可能产生费用。若 OCR 质量差，检查报告中的原文识别结果并调整扫描分辨率或 Tesseract 语言包。若任务仍在 extract 阶段失败，API 尚未处理文档，可查看完整错误中的 OCR 诊断。
+
+如果要在原来已有失败任务的数据库里重试，先对该数据库执行 `py -m agentos delete <旧失败任务编号>`，再重新 `submit` 文件。相同内容哈希的失败记录会被视为重复任务，不会自动重建。
 
 ## 中断恢复
 

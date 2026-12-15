@@ -1,7 +1,7 @@
 """PDF 文本提取。
 
-优先级：pypdf -> pdftotext 命令 -> 内置轻量解析。候选文本会过滤常见乱码和控制字符。
-内置解析只处理未加密、可解压文本流，足以应对课程演示用例。
+优先级：pypdf -> pdftotext 命令 -> 内置轻量解析 -> 可选本地 OCR。
+候选文本会过滤常见乱码和控制字符。内置解析只处理未加密、可解压文本流。
 """
 
 import hashlib
@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import unicodedata
 import zlib
 
@@ -112,6 +113,61 @@ def _pdftotext_extract(path: str) -> str:
     return proc.stdout if proc.returncode == 0 else ""
 
 
+def _ocr_extract(path: str) -> str:
+    """可选本地 OCR 后备，需要 PyMuPDF、Tesseract 和 chi_sim 语言数据。"""
+    tesseract = shutil.which("tesseract")
+    if not tesseract:
+        raise RuntimeError(
+            "系统未找到 tesseract.exe。请安装 Tesseract 并将其加入 PATH，然后重启终端。"
+        )
+    try:
+        import pymupdf
+    except ImportError as exc:
+        raise RuntimeError(
+            "当前运行 AgentOS 的 Python 环境未安装 PyMuPDF。"
+            "请使用该环境执行：python -m pip install pymupdf"
+        ) from exc
+
+    pages_text = []
+    try:
+        with pymupdf.open(path) as document, tempfile.TemporaryDirectory(
+            prefix="agentos_ocr_"
+        ) as temp_dir:
+            for index, page in enumerate(document):
+                image_path = os.path.join(temp_dir, f"page-{index + 1:04d}.png")
+                page.get_pixmap(
+                    matrix=pymupdf.Matrix(2, 2), alpha=False
+                ).save(image_path)
+                result = subprocess.run(
+                    [tesseract, image_path, "stdout", "-l", "chi_sim+eng", "--psm", "3"],
+                    capture_output=True,
+                    timeout=90,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if result.returncode != 0:
+                    detail = result.stderr.strip().splitlines()[-2:]
+                    raise RuntimeError(
+                        "Tesseract OCR 执行失败，常见原因是缺少 chi_sim 或 eng 语言数据。"
+                        + (" 输出：" + " ".join(detail) if detail else "")
+                    )
+                if result.returncode == 0 and result.stdout.strip():
+                    pages_text.append(f"[第 {index + 1} 页]\n{result.stdout.strip()}")
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Tesseract OCR 单页处理超过 90 秒，已停止。") from exc
+    except Exception as exc:
+        if isinstance(exc, RuntimeError):
+            raise
+        raise RuntimeError(f"本地 OCR 无法处理此 PDF：{exc}") from exc
+    text = "\n\n".join(pages_text)
+    if not text.strip():
+        raise RuntimeError(
+            "Tesseract 已运行，但没有识别到文字。请检查页面清晰度和中文语言数据。"
+        )
+    return text
+
+
 def extract_text(path: str) -> str:
     if not os.path.isfile(path):
         raise ExtractError(f"文件不存在: {path}")
@@ -148,9 +204,24 @@ def extract_text(path: str) -> str:
         if text.strip():
             found_unreadable_text = True
 
+    # OCR is an optional local fallback for scans and broken font mappings.
+    ocr_error = ""
+    try:
+        ocr_text = _ocr_extract(path)
+    except Exception as exc:
+        ocr_text = ""
+        ocr_error = str(exc)
+    if _is_usable_text(ocr_text):
+        return ocr_text.strip()
+
     if found_unreadable_text:
         raise ExtractError(
-            "PDF 提取结果包含乱码或不可读字符，请检查 PDF 的文本映射；"
-            "扫描件需要 OCR 才能提取。"
+            "PDF 的文字层包含乱码或不可读字符，且没有可用 OCR 结果。"
+            "可安装 PyMuPDF、Tesseract 和 chi_sim 中文语言数据，或先用 OCR 软件生成可搜索 PDF。"
+            + (f" OCR 诊断：{ocr_error}" if ocr_error else "")
         )
-    raise ExtractError("PDF 中没有可提取的文本（可能是扫描件或文件已损坏）")
+    raise ExtractError(
+        "PDF 中没有可提取的文本（可能是扫描件或文件已损坏）。"
+        "可安装 PyMuPDF、Tesseract 和 chi_sim 中文语言数据启用本地 OCR。"
+        + (f" OCR 诊断：{ocr_error}" if ocr_error else "")
+    )

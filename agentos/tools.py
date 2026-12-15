@@ -160,6 +160,14 @@ class ToolRuntime:
         if crash_after and self.successful_calls == crash_after:
             os.kill(os.getpid(), signal.SIGKILL)
 
+    def check_crash_before_chunk_commit(self):
+        """故障注入：模型返回后、分块结果事务提交前强制杀死进程。"""
+        crash_before = int(
+            os.environ.get("AGENTOS_CRASH_BEFORE_CHUNK_COMMIT", "0") or 0
+        )
+        if crash_before and self.successful_calls == crash_before:
+            os.kill(os.getpid(), signal.SIGKILL)
+
     # ---------- 结果写入 ----------
     def write_report(self, task_id: int, path: str, content: str):
         """先写临时文件再原子替换，避免崩溃产生半截报告。"""

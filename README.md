@@ -1,175 +1,231 @@
-# 面向课程资料整理的可恢复 AgentOS
+# AgentOS 课程资料整理系统
 
-操作系统设计与实现（2026 秋）期末大作业——第一版可运行实现。
+操作系统设计与实现（2026 秋）期末大作业。AgentOS 接收 PDF、TXT 或 Markdown 资料，提取文本后生成知识点摘要和复习题，并将报告保存为 Markdown。
 
-用户提交 PDF、TXT 或 Markdown 课程资料后，系统自动完成 **提取文本 → 生成知识点摘要 → 生成复习题 → 保存报告**。
-所有任务状态写入 SQLite；进程被强制关闭后重启，调度器会从最后一个成功检查点继续，
-已完成的分块不会重复调用模型。
-
-整个原型只依赖 Python 标准库，开箱即可运行。
+任务、分块结果、检查点和事件记录保存在 SQLite。系统采用单机、单 Agent、单执行槽位设计，提供分块轮转调度、崩溃恢复、可选本地 OCR、Local 与 DeepSeek 模型后端，以及 Tkinter GUI。
 
 ## 快速开始
 
-```bash
-# 一键演示：崩溃恢复、内容去重、坏文件隔离、指标统计
-python3 -m agentos demo
+在 Windows PowerShell 中进入项目目录：
 
-# 日常使用
-python3 -m agentos submit 资料1.pdf 资料2.pdf   # 提交任务（按内容哈希去重）
-python3 -m agentos run                           # 启动 FIFO 调度器，单执行槽位
-python3 -m agentos status                        # 查看任务状态与分块进度
-python3 -m agentos show 1                        # 在终端查看任务 1 的报告
-python3 -m agentos delete 1                      # 删除任务记录
-python3 -m agentos watch 资料目录                # 监视目录并自动提交稳定文件
-python3 -m agentos gui                            # 打开桌面界面
-python3 -m agentos logs [任务号]                 # 查看运行日志
+```powershell
+cd "E:\大三上\操作系统设计与实现\AgentOS-fork"
 ```
 
-Windows 也可以在 PowerShell 中使用 `py -m agentos ...`。若从 GUI 启动命令后还要继续在同一终端输入，可用 `Start-Process -FilePath py -ArgumentList @('-m', 'agentos', 'gui') -WorkingDirectory (Get-Location)` 独立启动窗口。
+使用本地规则模型处理资料，无需 API Key：
 
-生成物默认位于 `agentos.db`（状态库）和 `workspace/`（Markdown 报告）。
-
-> PDF 解析优先使用 pypdf 或系统 pdftotext，最后回退到内置轻量解析器。程序会过滤常见控制乱码、替代字符和私用字符。安装 pypdf 可改善中文 PDF 的文本映射。扫描件与加密 PDF 不在第一版范围内。
-
-## 目录监视与报告查看
-
-watch 命令每 2 秒扫描指定目录的第一层。文件大小和修改时间连续两次扫描未变化后才会入队，支持 PDF、TXT 和 Markdown。按 Ctrl+C 停止监视。目录监视采用轮询，不需要额外安装文件监听依赖。
-
-show 命令直接在终端输出指定任务的报告。status 会显示任务阶段、已完成分块、模型调用失败次数、任务级重试轮次和报告路径。
-
-gui 命令会打开 Tkinter 桌面界面，可选择资料、启动队列、查看任务进度、运行日志和生成报告，也可删除非运行中的任务记录。Tkinter 随 Python 提供，不需要额外安装 GUI 依赖。
-
-GUI 任务列表自动刷新。选中任务后，下方显示该任务日志和失败原因。双击任务行或点击“查看报告”打开已生成报告。删除按钮仅删除非运行中任务的数据库记录和相关日志。
-
-在 Windows PowerShell 中，若希望启动 GUI 后继续使用当前终端，可在项目目录运行：
-
-~~~powershell
-Start-Process -FilePath py -ArgumentList @('-m', 'agentos', 'gui') -WorkingDirectory (Get-Location)
-~~~
-
-delete 命令和 GUI 删除按钮会删除任务状态、分块、检查点和运行日志。运行中的任务不能删除，已生成的报告文件会保留。
-
-~~~bash
-python3 -m agentos watch 资料目录 --interval 2
-python3 -m agentos show 2
-~~~
-## 模块划分
-
-| 模块 | 文件 | 职责 |
-| --- | --- | --- |
-| 任务接口 | agentos/cli.py | 提交资料、监视目录、查看状态/日志/报告、启动调度 |
-| 调度器 | `agentos/scheduler.py` | SQLite 持久化 FIFO 队列，启动时回收未完成任务 |
-| 运行时 | `agentos/runtime.py` | 驱动 `extract → summarize → questions → write → done` 状态机 |
-| 状态库 | `agentos/store.py` | 任务、分块、检查点、运行日志（SQLite） |
-| 工具层 | `agentos/tools.py` | 文档读取、模型调用（超时/重试）、报告原子写入 |
-| PDF 解析 | `agentos/pdf.py` | 内置解析 / pypdf / pdftotext 多级回退 |
-| 模型接口 | `agentos/model.py` | `complete(system, user)` 统一接口 |
-
-### 数据模型
-
-- tasks：任务路径、标题、内容哈希、状态、阶段、FIFO 顺序、模型失败次数、任务重试轮次、重试时间、错误和报告路径。
-- `chunks`：文本分块及其 `summary` / `questions`。分块级结果就是恢复检查点的最小粒度。
-- `checkpoints`：阶段与分块进度快照。
-- `events`：完整运行日志，`kind='model_call'` 用于统计模型调用次数。
-
-## 故障恢复设计
-
-| 异常情况 | 处理方式 |
-| --- | --- |
-| 程序被强制关闭 | 重启时把 `running` 任务退回队列，从 `stage` + 分块结果继续 |
-| 模型调用超时或暂时失败 | 每次模型调用运行在可终止的隔离进程中；超时会终止并回收该进程。单次调用重试耗尽后进入 retry_wait，按退避时间重新加入 FIFO 队尾；最多进行 3 轮任务重试 |
-| 文件重复提交 | SHA-256 内容哈希唯一约束，直接复用已有任务 |
-| 文件在提交后变化 | 解析前后重新校验 SHA-256，版本不一致时停止任务并提示重新提交 |
-| 文件损坏 | 该任务进入 `failed`，记录原因，后续任务继续执行 |
-| 结果写入崩溃 | 先写同目录临时文件并 `fsync`，再 `os.replace` 原子替换 |
-| 任务失败阻塞 | 永久失败任务和等待重试任务不会阻挡其他就绪任务 |
-
-任务级重试次数和等待时间可通过 AGENTOS_TASK_RETRIES、AGENTOS_RETRY_BACKOFF、AGENTOS_RETRY_MAX_BACKOFF 配置。内部单次模型调用次数由 AGENTOS_RETRIES 控制。旧版 SQLite 数据库启动时会自动增加队列和重试字段。
-
-模型调用使用 multiprocessing 的 spawn 模式单独启动进程。超时后会终止并回收该进程，避免后台调用继续占用执行槽位。每次调用会增加一次进程启动开销。自定义模型对象需要支持 spawn 序列化；内置 AnthropicModel 会在工作进程中重建 SDK 客户端。
-### 故障注入（用于实验与演示）
-
-```bash
-# 第 5 次模型调用成功且结果落库后，SIGKILL 当前进程
-AGENTOS_CRASH_AFTER_CALLS=5 python3 -m agentos run
-
-# 前 2 次模型调用失败，验证重试
-AGENTOS_INJECT_FAILURES=2 python3 -m agentos run
-
-# 模拟慢模型，配合 1 秒超时验证超时处理
-AGENTOS_INJECT_SLOW=2 AGENTOS_TIMEOUT=1 python3 -m agentos run
+```powershell
+$env:AGENTOS_MODEL = "local"
+py -m agentos submit "E:/课程资料/lecture.pdf"
+py -m agentos run
+py -m agentos status
+py -m agentos show 1
 ```
 
-## 演示流程与指标
+打开 GUI：
 
-`python3 -m agentos demo` 会依次执行：
-
-1. 生成 3 份课程 PDF 并提交；
-2. 执行到第 5 次模型调用后强制杀死进程；
-3. 重启，展示任务 1 不重复处理、任务 2 从检查点继续；
-4. 再次提交相同 PDF，展示哈希去重；
-5. 加入损坏 PDF，展示失败隔离；
-6. 输出报告示例与指标。
-
-指标说明：
-
-- **恢复成功率**：崩溃时处于 `running` 的任务，重启后成功完成的比例。
-- **重复模型调用次数**：总模型调用数 − 理论最少调用数（分块数 × 2），本实现为 0。
-- **恢复耗时**：重启后完成剩余任务的时间。
-- **故障下完成率**：成功产出报告的任务数 / 全部任务数。
-
-## 使用真实模型
-
-默认 `LocalModel` 是离线、确定性的抽取式实现，便于复现实验。
-设置 `AGENTOS_MODEL=anthropic` 可切换到 Anthropic 官方 SDK：
-
-```bash
-pip install anthropic
-export ANTHROPIC_API_KEY=...
-AGENTOS_MODEL=anthropic python3 -m agentos run
-# 可选：AGENTOS_MODEL_ID，默认 claude-opus-5-5
+```powershell
+$env:AGENTOS_MODEL = "local"
+py -m agentos gui
 ```
 
-## 第一次迭代记录
+如果项目使用了虚拟环境，例如为了启用 OCR 安装了 PyMuPDF，请统一用该虚拟环境中的 Python 启动：
 
-迭代日期：2026-12-12
-基线：仓库第一版可运行实现
-目标：依据课程要求和小组总体方案，补齐第一版的文件接入、可恢复调度、输入可靠性和结果查看能力，同时保留单机、单 Agent、单执行槽位和 FIFO 范围。
+```powershell
+.\.venv\Scripts\python.exe -m agentos gui
+```
 
-| 对比项 | 第一版 | 第一次迭代 |
-| --- | --- | --- |
-| 资料接入 | 通过 submit 命令手动提交 | 新增 watch 命令，轮询指定目录第一层。文件大小和修改时间连续两次扫描稳定后自动入队，支持 PDF、TXT 和 Markdown |
-| 调度与重试 | FIFO 队列按任务编号执行，模型调用内部重试耗尽后任务失败 | 持久化队列顺序。暂时性模型错误进入 retry_wait，采用退避时间后重新排到 FIFO 队尾，等待期间调度其他就绪任务 |
-| 故障恢复 | 保存阶段及分块检查点，启动时恢复 running 任务 | 增加任务级重试轮次和重试时间字段。旧版 SQLite 数据库启动时自动迁移。进程恢复时保留原 FIFO 位置和检查点 |
-| 进度与结果 | status 查看任务状态和报告路径 | status 展示摘要与复习题的分块进度、模型失败次数和任务重试轮次；新增 show 命令直接查看报告 |
-| 输入版本 | 提交时按内容哈希去重 | 在文档解析前后复核 SHA-256，文件在排队或解析期间变化时停止任务并提示重新提交 |
-| PDF 解析 | 内置轻量解析器优先，按提取字符数判断成功 | 优先尝试 pypdf 和系统 pdftotext，再回退到内置解析器。过滤常见控制乱码、替代字符和私用字符，避免明显不可读的文本继续进入摘要流程 |
+GUI 中可以添加资料、处理队列、查看状态和日志、打开报告以及删除非运行中任务。窗口包含任务统计卡片，任务表和日志面板的分隔线可以拖动调整。GUI 关闭后，SQLite 中的任务和结果仍然保留。
 
-### 操作系统设计对应
+默认数据库为项目目录下的 `agentos.db`，报告保存在 `workspace/`。可以通过 `AGENTOS_DB` 和 `AGENTOS_WORK` 环境变量分别指定数据库和报告目录。数据库、报告和调度器锁文件已加入 `.gitignore`。
 
-- 任务记录及其状态、阶段、错误、重试信息和检查点对应任务控制块及进程状态。
-- queued 和 retry_wait 分别承载就绪任务与等待重试任务。队列顺序字段保证重试任务到期后重新排到队尾。
-- Scheduler 仍使用一个执行槽位，逐个运行任务。延迟重试期间可以继续处理其他就绪任务。
-- 每个已完成分块的摘要和复习题写入 SQLite，进程中断后从已保存结果恢复。
-- Runtime 通过统一工具层读取登记资料、调用模型和写入报告，维持受控的工具访问路径。
+## 选择模型
 
-目录监视采用标准库轮询，默认间隔 2 秒。结果展示使用 status 和 show 命令行入口，未增加额外 Web UI 依赖。
+### Local
 
-第一次迭代提交时完成了静态 Python 语法检查和 `git diff --check`，当时尚未运行项目测试套件。后续新增的自动化回归测试及人工演示步骤见 [test.md](test.md)。
+Local 是离线、确定性的轻量规则模型，不调用网络、不需要密钥。它通过简单句子排序生成摘要，并用模板生成复习题。适合演示任务队列、恢复和报告流程。它不是本地大语言模型，对中文材料的理解质量有限。
 
-本轮仍遵守第一版范围。扫描件 OCR、多 Agent 通信、分布式调度和向量记忆留作后续扩展。
+CLI：
 
-## 第一版范围
+```powershell
+$env:AGENTOS_MODEL = "local"
+py -m agentos run
+```
 
-单机、单 Agent、单执行槽位、统一模型接口、FIFO 调度、目录监视、任务状态持久化、检查点恢复、有限重试和报告查看。扫描件 OCR、多 Agent 通信、分布式调度与向量记忆仍作为后续扩展。
+GUI：启动前设置同一个环境变量，再点击“处理队列”：
 
-## 后续新增功能
+```powershell
+$env:AGENTOS_MODEL = "local"
+py -m agentos gui
+```
 
-第一次迭代提交后增加了以下能力：
+### DeepSeek API
 
-- **模型超时隔离**：每次模型调用在独立子进程运行。调用超时会终止并回收子进程，避免原线程超时返回后模型请求仍在后台运行。自定义模型需要支持 `multiprocessing` 的 `spawn` 序列化。
-- **桌面 GUI**：新增 `py -m agentos gui`，可添加资料、执行队列、查看状态/分块进度/日志和报告。
-- **任务删除**：GUI 删除按钮或 `py -m agentos delete <任务号>` 可删除非运行中任务的数据库记录、分块、检查点和事件日志。已生成的报告文件保留。
-- **自动化回归测试**：`py -m unittest discover -v` 验证超时子进程终止、GUI 工作线程中的进程调用，以及任务删除和运行中任务保护。
+DeepSeek 用于根据提取出的文本生成摘要和复习题。默认模型为 `deepseek-chat`，可通过 `DEEPSEEK_MODEL` 更换。项目使用 DeepSeek 的 Chat Completions HTTP 接口，不需要安装额外的 DeepSeek Python SDK。
 
-人工测试步骤和演示流程见 [test.md](test.md)。
+CLI 使用方式：
+
+```powershell
+$env:AGENTOS_MODEL = "deepseek"
+py -m agentos submit "E:/课程资料/lecture.pdf"
+py -m agentos run
+```
+
+运行队列时，CLI 会隐藏提示输入 DeepSeek API Key，并先验证密钥。API Key 无效或网络不可用时会显示错误。
+
+GUI 使用方式：
+
+```powershell
+$env:AGENTOS_MODEL = "deepseek"
+py -m agentos gui
+```
+
+点击“处理队列”后，GUI 会弹出掩码输入框，随后显示 API Key 验证状态。也可以在启动程序前设置 `DEEPSEEK_API_KEY` 环境变量，设置后程序不再弹出输入框。密钥只在进程内存中使用，不写入 SQLite、日志或报告。
+
+PDF 文件由 AgentOS 在本地提取文字，DeepSeek API 接收文字分块，不直接接收 PDF 文件。使用 DeepSeek 时需要联网，提交的文档文本会发送到 DeepSeek 服务，调用可能产生费用。
+
+如果已有失败任务，内容哈希去重会复用原任务。删除该失败任务后重新提交，才能重新处理同一份文件：
+
+```powershell
+py -m agentos status
+py -m agentos delete <任务编号>
+py -m agentos submit "E:/课程资料/lecture.pdf"
+py -m agentos run
+```
+
+### Anthropic API
+
+保留 Anthropic 后端。需安装 `anthropic` 包并设置 `ANTHROPIC_API_KEY`，再设置 `AGENTOS_MODEL=anthropic`。模型 ID 可通过 `AGENTOS_MODEL_ID` 配置。
+
+## PDF 解析与 OCR 准备
+
+常规文字 PDF 通常不需要 OCR。AgentOS 依次尝试 `pypdf`、系统 `pdftotext` 和内置轻量解析器。若页面是扫描图，或 PDF 的文字映射损坏，才会尝试 OCR。加密 PDF 需先自行解锁。
+
+本项目的 OCR 由 PyMuPDF 和 Tesseract 配合完成：
+
+- PyMuPDF 将 PDF 页面渲染为图像。
+- Tesseract 识别图像中的文字。
+- AgentOS 将识别结果分块，再交给所选模型生成内容。
+
+PyMuPDF 安装在项目虚拟环境中。由于部分 Python 安装由 uv 管理，推荐在项目目录创建虚拟环境：
+
+```powershell
+uv venv .venv
+uv pip install --python .venv\Scripts\python.exe pymupdf
+```
+
+如果没有 `uv`，可以使用 Python 自带的虚拟环境：
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install pymupdf
+```
+
+Tesseract 是独立的 Windows 程序，不会随 PyMuPDF 一起安装。可从 [UB Mannheim 的 Tesseract 安装页面](https://github.com/UB-Mannheim/tesseract/wiki)下载 64 位安装器。安装时选择简体中文 `chi_sim` 和英文 `eng` 语言数据，并将安装目录加入 Windows `PATH`。默认目录通常是 `C:\Program Files\Tesseract-OCR`。
+
+安装完成后重新打开 PowerShell，验证程序和语言包：
+
+```powershell
+Get-Command tesseract
+tesseract --version
+tesseract --list-langs
+```
+
+语言列表需要包含 `chi_sim` 和 `eng`。如果 `Get-Command` 找不到程序，先确认 `C:\Program Files\Tesseract-OCR\tesseract.exe` 是否存在，再将 `C:\Program Files\Tesseract-OCR` 加入 `PATH`。只对当前 PowerShell 临时生效的命令是：
+
+```powershell
+$env:Path += ";C:\Program Files\Tesseract-OCR"
+```
+
+安装 OCR 依赖后，AgentOS 会在普通解析方式没有得到可用文本时自动尝试 OCR。错误信息会说明缺少 PyMuPDF、Tesseract 或语言数据。模糊页面、表格、公式和复杂排版仍可能需要人工核对。
+
+如果 PyMuPDF 安装在 `.venv` 中，CLI 和 GUI 都要使用虚拟环境的 Python：
+
+```powershell
+.\.venv\Scripts\python.exe -m agentos submit "E:/课程资料/lecture.pdf"
+.\.venv\Scripts\python.exe -m agentos run
+.\.venv\Scripts\python.exe -m agentos gui
+```
+
+## 调度、SQLite 与恢复
+
+### 分块轮转
+
+最初版本按 FIFO 处理完整任务。当前版本仍按任务入队顺序选择就绪任务，但把一个摘要块或复习题块作为一个调度时间片。完成一个分块后，任务回到就绪队列尾部，其他任务可以先运行。该策略是单执行槽位下的协作式 RR，不会在一次模型调用中途抢占。
+
+`run --limit N` 的 N 表示最多执行 N 个时间片。通常直接运行 `py -m agentos run` 会处理队列，直到没有就绪或等待重试的任务。
+
+### 结果、日志和检查点事务
+
+每个摘要或复习题分块完成时，SQLite 在同一事务中提交：
+
+- 分块摘要或复习题结果。
+- 表示该分块已完成的检查点。
+- `chunk_complete` 完成事件。
+- 将任务重新排入就绪队列尾部的状态更新。
+
+事务要么全部提交，要么全部回滚，避免“日志或检查点显示完成，但结果没有保存”。模型调用成功事件在调用返回时单独记录，所以若模型返回后、分块事务提交前进程中断，该分块可能再次调用。事务提交后中断则该块会保留，不会因检查点不一致而重做。
+
+### 调度器进程锁
+
+处理同一 SQLite 数据库时，CLI、GUI 和 watch 共用一个操作系统排他锁。锁在启动恢复和调度期间持有，避免两个调度器同时恢复或处理相同任务。Windows 使用 `msvcrt` 锁，Linux/macOS 使用 `flock`。锁文件是数据库旁边的 `*.scheduler.lock` 文件，进程退出或崩溃后由操作系统释放，文件本身可以留在磁盘上。
+
+### 其他恢复能力
+
+- 任务阶段和分块结果持久化，启动时将遗留的 `running` 任务恢复到队列。
+- 内容 SHA-256 去重，处理前后检查源文件版本。
+- 模型调用在可终止的隔离子进程中运行，支持超时、内部重试和任务级延迟重试。
+- 单个坏文件或失败任务不会阻塞其他就绪任务。
+- 报告使用临时文件和原子替换写入。
+- `watch` 每两秒轮询指定目录第一层，文件大小和修改时间连续两次未变化后入队。可使用 `--interval` 修改间隔，Ctrl+C 停止。
+
+## CLI 命令
+
+```powershell
+py -m agentos submit <文件路径...>  # 提交资料
+py -m agentos run                  # 调度队列
+py -m agentos run --limit 1        # 运行一个时间片
+py -m agentos status               # 查看状态和分块进度
+py -m agentos logs [任务编号]      # 查看运行日志
+py -m agentos show <任务编号>      # 查看报告
+py -m agentos delete <任务编号>    # 删除非运行中任务
+py -m agentos watch <目录路径>     # 监视目录并自动提交资料
+py -m agentos gui                  # 打开桌面界面
+py -m agentos demo                 # 故障恢复演示
+```
+
+若从 GUI 启动后还要在同一个 PowerShell 窗口输入命令，可以将 GUI 独立启动：
+
+```powershell
+Start-Process -FilePath py `
+  -ArgumentList @('-m', 'agentos', 'gui') `
+  -WorkingDirectory (Get-Location)
+```
+
+## 迭代记录
+
+### 第一轮迭代
+
+- 增加 `watch`、任务级延迟重试、PDF 多级文本提取、输入文件版本检查、报告查看命令和任务进度展示。
+- 增加模型调用超时隔离、Tkinter GUI、非运行中任务删除和自动化回归测试。
+
+### 后续迭代
+
+- 将完整任务 FIFO 改为以摘要块和复习题块为时间片的协作式 RR。
+- 将分块结果、完成检查点、完成事件和重新排队状态放进同一 SQLite 事务。
+- 为共享数据库的调度器增加跨进程锁。
+- 增加 DeepSeek API 后端、API Key 预验证和本地 Tesseract OCR 回退。
+- 重整 GUI 的标题区、操作区、任务统计卡片、任务表和可拖动日志面板。
+- 将 SQLite 数据库、报告、虚拟环境和调度器锁文件加入 Git 忽略范围。
+
+项目仍遵循单机、单 Agent、单执行槽位范围。扫描件 OCR 是可选本地能力。加密 PDF、多 Agent 通信、分布式调度和向量记忆不在当前实现范围内。
+
+## 测试与人工演示
+
+标准库回归测试：
+
+```powershell
+py -m unittest discover -v
+```
+
+FIFO/RR 调度、事务中断边界、进程锁、GUI 操作、DeepSeek API 和 OCR 的人工验证步骤见 [test.md](test.md)。DeepSeek 和 OCR 场景分别需要可用的 API Key 和本地 OCR 依赖。
