@@ -1,6 +1,6 @@
 """PDF 文本提取。
 
-优先级：pypdf -> pdftotext 命令 -> 内置轻量解析 -> 可选本地 OCR。
+优先级：PyMuPDF 文字层 -> pypdf -> pdftotext 命令 -> 内置轻量解析 -> 可选本地 OCR。
 候选文本会过滤常见乱码和控制字符。内置解析只处理未加密、可解压文本流。
 """
 
@@ -89,6 +89,16 @@ def _simple_extract(raw: bytes) -> str:
     return " ".join(p for p in parts if p.strip())
 
 
+def _pymupdf_extract(path: str) -> str:
+    """直接读取文字层，无需渲染或运行 OCR。"""
+    try:
+        import pymupdf
+    except ImportError:
+        return ""
+    with pymupdf.open(path) as document:
+        return "\n".join(page.get_text() for page in document)
+
+
 def _pypdf_extract(path: str) -> str:
     try:
         from pypdf import PdfReader  # type: ignore
@@ -113,12 +123,28 @@ def _pdftotext_extract(path: str) -> str:
     return proc.stdout if proc.returncode == 0 else ""
 
 
+def _find_tesseract():
+    """优先使用 PATH，Windows 额外检查安装器常用目录。"""
+    executable = shutil.which("tesseract")
+    if executable or os.name != "nt":
+        return executable
+    for key in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        root = os.environ.get(key)
+        if root:
+            if key == "LOCALAPPDATA":
+                root = os.path.join(root, "Programs")
+            candidate = os.path.join(root, "Tesseract-OCR", "tesseract.exe")
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
 def _ocr_extract(path: str) -> str:
     """可选本地 OCR 后备，需要 PyMuPDF、Tesseract 和 chi_sim 语言数据。"""
-    tesseract = shutil.which("tesseract")
+    tesseract = _find_tesseract()
     if not tesseract:
         raise RuntimeError(
-            "系统未找到 tesseract.exe。请安装 Tesseract 并将其加入 PATH，然后重启终端。"
+            "在 PATH 和常用安装目录中未找到 Tesseract。若已安装到其他位置，请将其目录加入 PATH 并重启 AgentOS。"
         )
     try:
         import pymupdf
@@ -189,6 +215,7 @@ def extract_text(path: str) -> str:
         raise ExtractError("不是有效的 PDF 文件（缺少 %PDF 文件头）")
 
     candidates = (
+        lambda: _pymupdf_extract(path),
         lambda: _pypdf_extract(path),
         lambda: _pdftotext_extract(path),
         lambda: _simple_extract(raw),

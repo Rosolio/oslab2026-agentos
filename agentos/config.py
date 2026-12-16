@@ -19,5 +19,9 @@ RETRY_MAX_BACKOFF_SECONDS = float(os.environ.get("AGENTOS_RETRY_MAX_BACKOFF", "6
 # 文本分块大小（字符数）
 CHUNK_SIZE = int(os.environ.get("AGENTOS_CHUNK_SIZE", "600"))
 
-# 单个任务的最大状态机步数，防止逻辑错误导致死循环
-MAX_STEPS = 100
+# 新任务的持久化预算。在线 Token 包含输入和输出，本地模式不扣 Token。
+CONCURRENCY = max(1, int(os.getenv("AGENTOS_CONCURRENCY", "3")))
+CALL_LIMIT = max(0, int(os.getenv("AGENTOS_CALL_LIMIT", "100")))
+TIME_LIMIT = max(0, int(os.getenv("AGENTOS_TIME_LIMIT", "600")))
+TOKEN_LIMIT = max(0, int(os.getenv("AGENTOS_TOKEN_LIMIT", "200000")))
+OUTPUT_LIMIT = 1024

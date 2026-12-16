@@ -1,6 +1,6 @@
 """一键演示：崩溃恢复、内容去重、坏文件隔离与指标统计。
 
-演示脚本本身通过子进程调用 CLI，因此 SIGKILL 真正作用于一个独立进程。
+演示脚本本身通过子进程调用 CLI，因此 强制退出 真正作用于一个独立进程。
 """
 
 import os
@@ -19,6 +19,7 @@ WORK_DIR = os.path.join(DEMO_DIR, "workspace")
 
 _INJECTION_ENV = (
     "AGENTOS_CRASH_AFTER_CALLS",
+    "AGENTOS_CRASH_AFTER_PUBLISH",
     "AGENTOS_CRASH_BEFORE_CHUNK_COMMIT",
     "AGENTOS_INJECT_FAILURES",
     "AGENTOS_INJECT_SLOW",
@@ -29,6 +30,8 @@ def _env(extra=None):
     env = dict(os.environ)
     for key in _INJECTION_ENV:
         env.pop(key, None)
+    env["AGENTOS_MODEL"] = "local"
+    env["PYTHONIOENCODING"] = "utf-8"
     env["AGENTOS_DB"] = DB_PATH
     env["AGENTOS_WORK"] = WORK_DIR
     if extra:
@@ -42,7 +45,7 @@ def _cli(*args, extra_env=None):
         cwd=ROOT,
         env=_env(extra_env),
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
     )
 
 
@@ -88,13 +91,15 @@ def run_demo() -> int:
     _banner("② 启动调度器，并在第 5 次模型调用成功后强制杀死进程")
     started = time.time()
     killed = _cli("run", extra_env={"AGENTOS_CRASH_AFTER_CALLS": "5"})
-    if killed.returncode < 0:
+    if killed.returncode == 91:
+        print("  调度进程已在提交后强制退出")
+    elif killed.returncode < 0:
         print(f"  进程被信号 {-killed.returncode} 终止（模拟程序被强制关闭）")
     else:
         print(f"  注意：进程未按预期中止，退出码 {killed.returncode}")
     _show(_cli("status"))
-    crashed = [t["id"] for t in _query("SELECT id FROM tasks WHERE status = 'running'")]
-    print(f"  数据库中断点：任务 {crashed or '无'} 处于 running，检查点与已完成分块保留")
+    crashed = [t["id"] for t in _query("SELECT id FROM tasks WHERE status IN ('running','blocked')")]
+    print(f"  数据库中断点：任务 {crashed or '无'} 仍在运行或等待模型，检查点与已完成分块保留")
 
     _banner("③ 重新启动调度器，从检查点继续")
     recovery_start = time.time()
@@ -136,7 +141,7 @@ def run_demo() -> int:
     )] if crashed else []
 
     print(f"  恢复成功率       : {sum(1 for s in recovered if s == 'done')}/{len(recovered)}")
-    print(f"  重复模型调用次数 : {duplicate_calls}（总调用 {total_calls}，理论最少 {expected_calls}）")
+    print(f"  多余成功提交次数 : {duplicate_calls}（总调用 {total_calls}，理论最少 {expected_calls}）")
     print(f"  恢复耗时         : {recovery_time:.2f}s")
     print(f"  故障下完成率     : {done}/{done + failed} 个任务成功产出报告")
     print(f"  演示总耗时       : {time.time() - started:.2f}s")
