@@ -93,7 +93,7 @@ py -m agentos status
 py -m agentos logs 1
 ```
 
-预期进程被终止，模型调用成功事件存在，但分块结果、完成检查点和让出执行槽事件都不存在。清除注入变量后重启，当前块会重新调用并正常保存：
+预期进程被终止，派发和阻塞记录存在，模型调用成功事件、分块结果、完成检查点和唤醒事件均未提交。清除注入变量后重启，当前块会重新调用并正常保存：
 
 ```powershell
 Remove-Item Env:AGENTOS_CRASH_BEFORE_CHUNK_COMMIT
@@ -281,9 +281,33 @@ py -m agentos status
 py -m agentos logs 1
 ```
 
-CLI 会隐藏提示输入 DeepSeek API Key。GUI 模式会弹出掩码输入框。程序先验证 Key，并在终端或 GUI 显示验证状态。通过后，程序在本地解析 PDF，必要时用 Tesseract OCR，再将文本分块发送到 DeepSeek；原始 PDF 不会上传。API 调用需要联网并可能产生费用。若 OCR 质量差，检查报告中的原文识别结果并调整扫描分辨率或 Tesseract 语言包。若任务仍在 extract 阶段失败，API 尚未处理文档，可查看完整错误中的 OCR 诊断。
+CLI 会隐藏输入 DeepSeek API Key，并先验证 Key。通过后，程序在本地解析 PDF，必要时用 Tesseract OCR，然后暂停在 approval。核对 `py -m agentos ops 1`，此时模型尝试为 0。只有同意费用和发送内容时才按 status 给出的审批号执行 `py -m agentos approve 1 3`（3 换成实际值），再运行 `py -m agentos run`。也可用 `py -m agentos local 1` 转本地。原始 PDF 不会上传。API 调用需要联网并可能产生费用。若 OCR 质量差，检查报告中的原文识别结果并调整扫描分辨率或 Tesseract 语言包。若任务仍在 extract 阶段失败，API 尚未处理文档，可查看完整错误中的 OCR 诊断。
 
 如果要在原来已有失败任务的数据库里重试，先对该数据库执行 `py -m agentos delete <旧失败任务编号>`，再重新 `submit` 文件。相同内容哈希的失败记录会被视为重复任务，不会自动重建。
+
+### GUI 自动审批与密钥复用
+
+在已有测试目录中选择独立的数据库。以下自动化测试用真实 Tk 控件和本地模拟响应，不需要有效密钥。
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest tests.test_reviews -v
+```
+
+手动验证可在项目目录执行以下命令。
+
+```powershell
+$env:AGENTOS_DB = Join-Path $testRoot "gui-review.db"
+$env:AGENTOS_WORK = Join-Path $testRoot "gui-review-reports"
+$env:AGENTOS_MODEL = "deepseek"
+.\.venv\Scripts\python.exe -m agentos gui
+```
+
+1. 添加两份不同的短文本，点击“处理队列”。首次弹窗前无需输入 Key，检查文件、块数、预计次数和预算。
+2. 对第一份点“稍后处理”，第二份点“改用本地”。第二份应自动继续。第一份仍高亮，双击可重新打开审批。
+3. 若未配置环境密钥，点击“批准并继续”后取消输入。窗口应保留，模型尝试仍为零。选择“拒绝”可结束任务。
+4. 仅在同意外发与计费时，用两份新文本分别批准并输入有效密钥。第二份仍需审批，但同一会话不再要求输入。清除会话密钥后，新审批应重新提示输入。
+5. 若已有旧的待审批任务，使用相同数据库和在线模型重启 GUI，检查是否直接弹窗。无需删除或重新提交。
+6. 验证结束后，继续离线测试前执行 `$env:AGENTOS_MODEL = "local"`。
 
 ## 中断恢复
 
@@ -317,6 +341,78 @@ py -m agentos status
 py -m agentos logs 1
 ```
 
-预期调度器将遗留的 `running` 任务恢复，并从已保存的分块结果继续。若中断发生在某块模型调用完成并保存之前，该块会重新调用，这是检查点的预期边界。
+预期调度器将遗留的本地 `running` 和 `blocked` 任务恢复，并从已保存的分块结果继续。若中断发生在某块模型调用完成并保存之前，该块会重新调用，这是检查点的预期边界。
 
-`py -m agentos demo` 也包含故障演示，但其中强制终止进程的 `SIGKILL` 路径在 Windows 上可能表现不同。跨平台手工验证恢复时优先使用上述 Ctrl+C 流程。
+内置演示 `py -m agentos demo` 固定使用 Local，会重建项目里的 `.demo` 临时目录。
+
+## 五大模块的连贯演示
+
+沿用开头的准备步骤。若使用虚拟环境，下面所有 `py` 均可换成 `.\.venv\Scripts\python.exe`。新一轮演示先清除前面设置的故障注入变量。
+
+### 1．任务管理与操作明细
+
+```powershell
+$env:AGENTOS_MODEL = "local"
+$env:AGENTOS_DB = Join-Path $testRoot "bounded.db"
+$env:AGENTOS_WORK = Join-Path $testRoot "bounded-reports"
+$env:AGENTOS_CALL_LIMIT = "1"
+$env:AGENTOS_CONCURRENCY = "2"
+$env:AGENTOS_INJECT_SLOW = "2"
+py -m agentos submit (Join-Path $testRoot "lecture-a.md") (Join-Path $testRoot "lecture-b.txt")
+py -m agentos status
+```
+
+两个任务都是 queued。额度在提交时确定。
+
+### 2．调度与并发
+
+```powershell
+py -m agentos run
+py -m agentos logs
+py -m agentos ops 1
+```
+
+日志中，两次阻塞通常出现在首个返回之前。两个摘要各占一次额度，任务尝试出题时停在 budget_wait。再执行 run，未追加前不会反复重试。可用 GUI 查看“等待模型”和“预算不足”。
+
+### 3．进程通信与同步
+
+沿用上文进程锁和超时隔离用例。若想同时观察两个窗口，先启动 GUI，命令行执行 run。GUI 能刷新状态，重叠调度会提示锁冲突。测试 `test_block_wake_and_bound` 验证慢请求等待时快请求可以先完成，并发上限生效。
+
+### 4．存储与未决发布核验
+
+```powershell
+Remove-Item Env:AGENTOS_CALL_LIMIT, Env:AGENTOS_INJECT_SLOW -ErrorAction SilentlyContinue
+$env:AGENTOS_DB = Join-Path $testRoot "publish.db"
+$env:AGENTOS_WORK = Join-Path $testRoot "publish-reports"
+py -m agentos submit (Join-Path $testRoot "lecture-a.md")
+$env:AGENTOS_CRASH_AFTER_PUBLISH = "1"
+py -m agentos run
+Remove-Item Env:AGENTOS_CRASH_AFTER_PUBLISH
+$report = Join-Path $env:AGENTOS_WORK "001_report.md"
+Add-Content $report "My handwritten note" -Encoding utf8
+py -m agentos run
+py -m agentos ops 1
+py -m agentos save-as 1
+py -m agentos run
+Get-Content $report -Tail 2
+py -m agentos status
+```
+
+首次运行预期以 92 退出。手动添加的文字会触发 verify。另存后，旧报告末尾仍有手写内容，任务指向另一份报告。换一套新目录重试，跳过 Add-Content 可验证仅补登记。覆盖分支见自动化测试 `test_changed_report_recheck_then_save_as`。
+
+### 5．资源与权限
+
+```powershell
+$env:AGENTOS_DB = Join-Path $testRoot "bounded.db"
+$env:AGENTOS_WORK = Join-Path $testRoot "bounded-reports"
+py -m agentos budget 1 --calls 1
+py -m agentos run
+py -m agentos status
+py -m agentos gui
+```
+
+任务 1 已完成，任务 2 仍暂停。在任务 2 的弹窗里选择“追加预算”，输入 `1 0 0` 后自动续跑。完成后核对两次模型操作和一次发布。离线验证外发审批、模型变更与未知结果可运行以下命令，测试替身不会联网。
+
+```powershell
+py -m unittest tests.test_system.SystemTests.test_budget_approval_and_model_change tests.test_system.SystemTests.test_uncertain_does_not_resend -v
+```

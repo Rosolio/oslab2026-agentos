@@ -5,8 +5,11 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from . import config
-from .model import SYSTEM_QUESTIONS, SYSTEM_SUMMARY
-from .tools import RetryableToolError, ToolError
+from .reports import publish
+from .model import (
+    DeepSeekAuthError, DeepSeekSession, LocalModel, SYSTEM_QUESTIONS, SYSTEM_SUMMARY,
+)
+from .tools import RetryableToolError, ToolError, ToolTimeout
 
 
 def split_chunks(text: str, size: int):
@@ -15,7 +18,8 @@ def split_chunks(text: str, size: int):
         return []
     pieces = [piece.strip() for piece in re.split(r"(?<=[.!?。！？])\s+", text) if piece.strip()]
     chunks, current = [], ""
-    for piece in pieces:
+    size = max(1, size)
+    for piece in (p[i:i + size] for p in pieces for i in range(0, len(p), size)):
         if current and len(current) + len(piece) + 1 > size:
             chunks.append(current.strip())
             current = piece
@@ -31,139 +35,157 @@ class AgentRuntime:
         self.store = store
         self.tools = tools
 
-    def run(self, task) -> dict:
-        task_id = task["id"]
-        self.store.update_task(task_id, status="running", retry_at=None)
-        self.store.add_event(
-            task_id, f"任务获得执行时间片：{task['title']}（阶段 {task['stage']}）"
-        )
-
+    def dispatch(self, task, pool):
+        tid = task["id"]
+        self.store.add_event(tid, f"任务获得执行时间片：{task['title']}（阶段 {task['stage']}）")
         try:
-            for _ in range(config.MAX_STEPS):
-                task = self.store.get_task(task_id)
-                if task["status"] != "running":
-                    return task
-                stage = task["stage"]
-                if stage == "extract":
-                    self._extract(task)
-                elif stage == "summarize":
-                    if self._summarize_one(task):
-                        return self.store.get_task(task_id)
-                elif stage == "questions":
-                    if self._questions_one(task):
-                        return self.store.get_task(task_id)
-                elif stage == "write":
-                    self._write(task)
-                elif stage == "done":
-                    self.store.update_task(task_id, status="done")
-                    return self.store.get_task(task_id)
-                else:
-                    raise ToolError(f"未知任务阶段: {stage}")
-            raise ToolError(f"超过最大步数 {config.MAX_STEPS}")
-        except RetryableToolError as exc:
-            current = self.store.get_task(task_id)
-            retry_round = int(current["retry_round"])
-            if retry_round < config.MAX_TASK_RETRIES:
-                retry_round += 1
-                base_delay = max(0.0, config.RETRY_BACKOFF_SECONDS)
-                max_delay = max(base_delay, config.RETRY_MAX_BACKOFF_SECONDS)
-                delay = min(base_delay * (2 ** (retry_round - 1)), max_delay)
-                retry_at = (
-                    datetime.now(timezone.utc) + timedelta(seconds=delay)
-                ).isoformat(timespec="seconds")
-                self.store.update_task(
-                    task_id,
-                    status="retry_wait",
-                    retry_round=retry_round,
-                    retry_at=retry_at,
-                    error=str(exc),
-                )
-                self.store.add_event(
-                    task_id,
-                    f"模型暂时失败，进入等待重试队列（{retry_round}/"
-                    f"{config.MAX_TASK_RETRIES}），计划于 {retry_at} 后重试",
-                    kind="retry",
-                    level="warn",
-                )
-            else:
-                self._fail(task_id, exc)
-            return self.store.get_task(task_id)
-        except Exception as exc:  # noqa: BLE001 - 单任务失败不应影响队列
-            self._fail(task_id, exc)
-            return self.store.get_task(task_id)
-
-    def _fail(self, task_id: int, error: Exception):
-        self.store.update_task(
-            task_id, status="failed", retry_at=None, error=str(error)
-        )
-        self.store.add_event(task_id, f"任务失败：{error}", level="error")
-
-    # ---------- 各阶段 ----------
-    def _extract(self, task):
-        task_id = task["id"]
-        if not self.store.get_chunks(task_id):
-            text = self.tools.read_document(task)
-            chunks = split_chunks(text, config.CHUNK_SIZE)
+            if task["stage"] == "extract":
+                if not self.store.get_chunks(tid):
+                    with self.store.measure(tid, "read"):
+                        text = self.tools.read_document(task)
+                    with self.store.measure(tid, "split"):
+                        chunks = split_chunks(text, config.CHUNK_SIZE)
+                        if not chunks:
+                            raise ToolError("文档没有可处理的文本")
+                        self.store.replace_chunks(tid, chunks)
+                with self.store.atomic():
+                    n = self.store.chunk_progress(tid)["total"]
+                    self.store.checkpoint(tid, "extract", {"chunks": n})
+                    self.store.add_event(tid, f"文本已切分为 {n} 块")
+                    self.store.update_task(tid, stage="summarize")
+            task = self.store.get_task(tid)
+            chunks = self.store.get_chunks(tid)
+            for stage, kind, prompt in (("summarize", "summary", SYSTEM_SUMMARY),
+                                        ("questions", "questions", SYSTEM_QUESTIONS)):
+                chunk = next((c for c in chunks if c[kind] is None), None)
+                if chunk is not None:
+                    self.store.update_task(tid, stage=stage)
+                    return self._submit(task, chunk, kind, prompt, pool)
             if not chunks:
-                raise ToolError("文档没有可处理的文本")
-            self.store.replace_chunks(task_id, chunks)
-            self.store.add_event(task_id, f"文本已切分为 {len(chunks)} 个分块")
-        self.store.update_task(task_id, stage="summarize")
-        self.store.checkpoint(
-            task_id, "extract", {"chunks": len(self.store.get_chunks(task_id))}
-        )
+                raise ToolError("没有已保存的文本块")
+            self.store.update_task(tid, stage="write")
+            publish(self.store, task, self._build_report(task, chunks))
+        except Exception as exc:
+            with self.store.atomic():
+                for op in self.store.operations(tid):
+                    if op["status"] == "pending":
+                        self.store.finish(op["id"], "failed", str(exc))
+                self._fail(tid, exc)
+        return None
 
-    def _summarize_one(self, task):
-        task_id = task["id"]
-        for chunk in self.store.get_chunks(task_id):
-            if chunk["summary"]:
-                continue
-            summary = self.tools.call_model(
-                task_id,
-                SYSTEM_SUMMARY,
-                chunk["text"],
-                label=f"摘要/第{chunk['idx'] + 1}块",
-            )
+    def _submit(self, task, chunk, kind, prompt, pool):
+        tid = task["id"]
+        model = LocalModel() if task["force_local"] else self.tools.model
+        online = not isinstance(model, LocalModel)
+        name = type(model).__name__
+        if isinstance(model, DeepSeekSession):
+            name = model.name
+            model = model.current()
+        elif online:
+            name += "/" + str(getattr(model, "model_id", "default"))
+        grant = task["content_hash"] + "|" + name
+        if online and (grant != task["grant_key"] or model is None):
+            p = self.store.chunk_progress(tid)
+            count = 2 * p["total"] - p["summarized"] - p["questioned"]
+            self.store.pause(tid, "approval",
+                             f"将向 {name} 发送 {task['path']} 的文本（SHA256 {task['content_hash'][:12]}，"
+                             f"共 {p['total']} 块，预计剩余 {count} 次，重试另计），可能产生费用。",
+                             model=name, expected=grant)
+            return None
+
+        reserve = 0
+        if online:
+            reserve = len((prompt + chunk["text"]).encode()) + config.OUTPUT_LIMIT + 64
+        remaining = task["time_limit"] - task["elapsed"]
+        if task["calls"] >= task["call_limit"] or remaining <= 0 or (
+                reserve and task["tokens"] + reserve > task["token_limit"]):
+            missing = []
+            if task["calls"] >= task["call_limit"]:
+                missing.append("至少 1 次调用")
+            if remaining <= 0:
+                missing.append(f"至少 {int(-remaining) + 1} 秒执行时间")
+            if reserve and task["tokens"] + reserve > task["token_limit"]:
+                deficit = task["tokens"] + reserve - task["token_limit"]
+                missing.append(f"至少 {deficit} 个在线 Token")
+            self.store.pause(tid, "budget_wait", "预算不足，请追加" + "、".join(missing) + "。")
+            return None
+        timeout = min(self.tools.timeout, remaining)
+        self.tools._attempts += 1
+        inject = self.tools._attempts <= int(os.getenv("AGENTOS_INJECT_FAILURES", "0") or 0)
+        with self.store.atomic():
+            oid = self.store.start(tid, kind, idx=chunk["idx"], model=name, expected=grant,
+                                   reserved=reserve, deadline=timeout)
+            self.store.conn.execute("UPDATE tasks SET calls=calls+1 WHERE id=?", (tid,))
+            self.store.update_task(tid, status="blocked")
+            self.store.add_event(tid, f"操作 #{oid} {name} {kind} 第 {chunk['idx']+1} 块，阻塞等待模型",
+                                 kind="block")
+        return pool.submit(self.tools.request, model, prompt, chunk["text"], timeout, inject), oid
+
+    def wake(self, oid, response):
+        result, usage, error, seconds = response
+        op = self.store.operation(oid)
+        tid = op["task_id"]
+        task = self.store.get_task(tid)
+        measured = (0, 0, "")
+        if op["reserved"] and usage and len(usage) == 2 and all(
+                isinstance(n, int) and n >= 0 for n in usage):
+            measured = (*usage, "api")
+        with self.store.atomic():
+            if error:
+                status = "timeout" if isinstance(error, ToolTimeout) else "failed"
+                reason = str(error)
+                if isinstance(error, DeepSeekAuthError) and isinstance(self.tools.model, DeepSeekSession):
+                    self.tools.model.clear()
+                    reason = "DeepSeek 拒绝了当前密钥。请重新验证，或改用本地。"
+                    self.store.finish(oid, "denied", reason, seconds, (0, 0, "denied"))
+                    self.store.update_task(tid, retry_count=task["retry_count"] + 1)
+                    self.store.pause(tid, "approval", reason, model=op["model"],
+                                     expected=op["expected"], idx=op["idx"])
+                    return
+                if op["reserved"] and not isinstance(error, RetryableToolError):
+                    # 在线异常可能包含供应商返回的敏感内容，避免写入数据库。
+                    reason = f"在线调用异常（{type(error).__name__}），服务端结果未知"
+                    status = "timeout" if isinstance(error, ToolTimeout) else "unknown"
+                self.store.finish(oid, status, reason, seconds, measured)
+                self.store.update_task(tid, retry_count=task["retry_count"] + 1)
+                self.store.add_event(tid, f"操作 #{oid} 失败：{reason}", level="warn")
+                if op["reserved"] and not isinstance(error, RetryableToolError):
+                    self.store.pause(tid, "uncertain",
+                                     f"{reason}。操作 #{oid} {op['model']} 可能已计费，批准将重发该块。",
+                                     model=op["model"], expected=op["expected"], idx=op["idx"])
+                elif task["elapsed"] + seconds >= task["time_limit"]:
+                    self.store.pause(tid, "budget_wait", "已达到执行时间预算，请追加秒数后继续。")
+                else:
+                    self._retry(task, reason)
+                return
+            self.tools.successful_calls += 1
             self.tools.check_crash_before_chunk_commit()
-            self.store.save_chunk_result(task_id, chunk["idx"], "summary", summary)
-            self.tools.check_crash()
-            return True
-        self.store.update_task(task_id, stage="questions", status="running")
-        self.store.add_event(task_id, "所有分块摘要完成")
-        return False
+            self.store.finish(oid, elapsed=seconds, usage=measured)
+            self.store.update_task(tid, attempt=0)
+            self.store.add_event(tid, f"操作 #{oid} 模型调用成功", kind="model_call")
+            self.store.save_chunk_result(tid, op["idx"], op["kind"], result)
+        self.tools.check_crash()
 
-    def _questions_one(self, task):
-        task_id = task["id"]
-        for chunk in self.store.get_chunks(task_id):
-            if chunk["questions"]:
-                continue
-            questions = self.tools.call_model(
-                task_id,
-                SYSTEM_QUESTIONS,
-                chunk["text"],
-                label=f"复习题/第{chunk['idx'] + 1}块",
-            )
-            self.tools.check_crash_before_chunk_commit()
-            self.store.save_chunk_result(task_id, chunk["idx"], "questions", questions)
-            self.tools.check_crash()
-            return True
-        self.store.update_task(task_id, stage="write", status="running")
-        self.store.add_event(task_id, "所有分块复习题完成")
-        return False
+    def _retry(self, task, reason):
+        tid = task["id"]
+        attempt = task["attempt"] + 1
+        if attempt < self.tools.max_retries:
+            self.store.enqueue(tid, attempt=attempt)
+            return
+        rounds = task["retry_round"]
+        if rounds >= config.MAX_TASK_RETRIES:
+            self._fail(tid, reason)
+            return
+        delay = min(max(0, config.RETRY_BACKOFF_SECONDS) * 2 ** rounds,
+                    max(0, config.RETRY_MAX_BACKOFF_SECONDS))
+        due = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat(timespec="seconds")
+        self.store.update_task(tid, status="retry_wait", retry_round=rounds+1,
+                               retry_at=due, error=reason, attempt=0)
+        self.store.add_event(tid, f"等待第 {rounds+1} 轮重试，计划于 {due} 唤醒", kind="retry")
 
-    def _write(self, task):
-        task_id = task["id"]
-        chunks = self.store.get_chunks(task_id)
-        report = self._build_report(task, chunks)
-        filename = f"{task_id:03d}_report.md"
-        path = os.path.join(config.WORK_DIR, filename)
-        self.tools.write_report(task_id, path, report)
-        self.store.set_result(task_id, path)
-        self.store.update_task(
-            task_id, stage="done", status="done", error=None, retry_at=None
-        )
-        self.store.checkpoint(task_id, "done", {"result": path})
-        self.store.add_event(task_id, "任务完成")
+    def _fail(self, tid, error):
+        self.store.update_task(tid, status="failed", retry_at=None, error=str(error))
+        self.store.add_event(tid, f"任务失败：{error}", level="error")
 
     def _build_report(self, task, chunks) -> str:
         lines = [

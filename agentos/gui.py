@@ -4,11 +4,12 @@ import os
 import queue
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from . import config
-from .model import DeepSeekModel, build_model
+from .model import DeepSeekSession, build_model
+from .reviews import ReviewWindow, TITLES
 from .pdf import hash_file
 from .runtime import AgentRuntime
 from .scheduler import Scheduler
@@ -17,6 +18,12 @@ from .tools import ToolRuntime
 
 
 STATUS_LABELS = {
+    "blocked": "等待模型",
+    "approval": "待外发审批",
+    "verify": "报告待核验",
+    "budget_wait": "预算不足",
+    "uncertain": "待确认重发",
+    "rejected": "已拒绝",
     "queued": "待处理",
     "running": "运行中",
     "retry_wait": "等待重试",
@@ -43,6 +50,11 @@ class AgentOSApp:
         self.store = Store(config.DB_PATH)
         self.ui_events = queue.Queue()
         self.worker = None
+        self.resume_requested = False
+        self.dialog = None
+        self.notified = set()
+        self.backend = os.environ.get("AGENTOS_MODEL", "local").lower()
+        self.session = DeepSeekSession() if self.backend == "deepseek" else None
         self.selected_task_id = None
         self.visible_event_ids = ()
         self.metric_vars = {
@@ -54,8 +66,9 @@ class AgentOSApp:
         self._configure_style()
         self._build_layout()
         self._refresh_tasks()
-        self.root.after(250, self._drain_ui_events)
-        self.root.after(1200, self._auto_refresh)
+        self.refresh_job = None
+        self.event_job = self.root.after(150, self._drain_ui_events)
+        self.poll_job = self.root.after(1200, self._auto_refresh)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
 
     def _configure_style(self):
@@ -111,7 +124,7 @@ class AgentOSApp:
         tk.Label(hero, text="课程资料整理与任务调度", bg="#14263F", fg="#B9C8DB",
                  font=("Microsoft YaHei UI", 10)).grid(row=1, column=0, sticky="nw",
                                                          padx=26, pady=(1, 15))
-        tk.Label(hero, text="单机工作台  ·  SQLite 持久化", bg="#203754", fg="#D5E2F1",
+        tk.Label(hero, text=f"模型  {os.getenv('AGENTOS_MODEL', 'local')}   ·   并发上限 {config.CONCURRENCY}", bg="#203754", fg="#D5E2F1",
                  font=("Microsoft YaHei UI", 9), padx=13, pady=7).grid(
                      row=0, column=1, rowspan=2, sticky="e", padx=24)
 
@@ -153,8 +166,11 @@ class AgentOSApp:
         title_row.grid(row=0, column=0, sticky="ew", pady=(0, 9))
         title_row.columnconfigure(0, weight=1)
         ttk.Label(title_row, text="任务队列", style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(title_row, text="按入队顺序进入，分块轮转执行", style="Muted.TLabel").grid(
-            row=0, column=1, sticky="e")
+        self.attention = tk.StringVar()
+        ttk.Label(title_row, textvariable=self.attention, style="Muted.TLabel").grid(
+            row=0, column=1, sticky="e", padx=12)
+        ttk.Button(title_row, text="操作明细与审批", style="Primary.TButton",
+                   command=self._inspect).grid(row=0, column=2, sticky="e")
 
         table_frame = ttk.Frame(task_card, style="Card.TFrame")
         table_frame.grid(row=1, column=0, sticky="nsew")
@@ -182,6 +198,7 @@ class AgentOSApp:
             self.tasks.column(key, width=width, minwidth=56, anchor=anchor,
                               stretch=(key == "title"))
         self.tasks.tag_configure("odd", background="#F8FAFD")
+        self.tasks.tag_configure("waiting", background="#FFF4DC", foreground="#894500")
 
         scrollbar = ttk.Scrollbar(
             table_frame, orient="vertical", command=self.tasks.yview
@@ -190,7 +207,7 @@ class AgentOSApp:
         self.tasks.grid(row=0, column=0, sticky="nsew")
         scrollbar.grid(row=0, column=1, sticky="ns")
         self.tasks.bind("<<TreeviewSelect>>", self._on_task_selected)
-        self.tasks.bind("<Double-1>", lambda _event: self._open_report())
+        self.tasks.bind("<Double-1>", self._open_selected)
 
         log_card = ttk.Frame(content, style="Card.TFrame", padding=(14, 11))
         log_card.columnconfigure(0, weight=1)
@@ -225,6 +242,11 @@ class AgentOSApp:
 
         footer = ttk.Frame(self.root, padding=(20, 0, 20, 12))
         footer.grid(row=4, column=0, sticky="ew")
+        if self.session:
+            self.key_status = tk.StringVar()
+            self.clear_key = ttk.Button(footer, text="清除会话密钥", command=self._clear_key)
+            self.clear_key.pack(side="right")
+            ttk.Label(footer, textvariable=self.key_status).pack(side="right", padx=10)
         ttk.Label(
             footer,
             text=(
@@ -286,70 +308,66 @@ class AgentOSApp:
         elif added:
             self.activity.set(f"已新增 {added} 项")
 
+    def online_name(self):
+        if self.session:
+            return self.session.name
+        if self.backend == "anthropic":
+            return "AnthropicModel/" + os.environ.get("AGENTOS_MODEL_ID", "claude-opus-5-5")
+        return None
+
+    def _clear_key(self):
+        self.session.clear()
+        self.activity.set("后续在线请求需重新验证")
+        self._refresh_tasks()
+
+    def resume_queue(self):
+        # 决策可能恰好发生在调度器退出前。等完成通知后再检查，避免漏唤醒或重复抢锁。
+        if self.worker is not None:
+            self.resume_requested = True
+        else:
+            self._run_queue()
+
     def _run_queue(self):
-        if self.worker and self.worker.is_alive():
+        if self.worker is not None:
             return
-
-        api_key = None
-        if os.environ.get("AGENTOS_MODEL", "local").lower() == "deepseek":
-            api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-            if not api_key:
-                api_key = simpledialog.askstring(
-                    "DeepSeek API Key",
-                    "请输入 DeepSeek API Key。密钥只在本次运行期间保存在内存中。",
-                    show="*",
-                    parent=self.root,
-                )
-                if not api_key or not api_key.strip():
-                    self.activity.set("已取消运行，未输入 DeepSeek API Key")
-                    return
-                api_key = api_key.strip()
-
         self.run_button.configure(state="disabled")
         self.activity.set("正在处理队列")
-        self.worker = threading.Thread(
-            target=self._run_queue_worker, args=(api_key,), daemon=True
-        )
+        self.worker = threading.Thread(target=self._run_queue_worker, daemon=True)
         self.worker.start()
 
-    def _run_queue_worker(self, api_key=None):
+    def _run_queue_worker(self):
         worker_store = None
         try:
             worker_store = Store(config.DB_PATH)
-            model = build_model(api_key=api_key, prompt_for_key=False)
-            if isinstance(model, DeepSeekModel):
-                self.ui_events.put(("status", "正在验证 DeepSeek API Key…"))
-                model.validate_credentials()
-                self.ui_events.put(("status", "DeepSeek API Key 验证通过，开始处理队列"))
-            runtime = AgentRuntime(
-                worker_store,
-                ToolRuntime(worker_store, model),
-            )
+            model = self.session or build_model(prompt_for_key=False)
+            runtime = AgentRuntime(worker_store, ToolRuntime(worker_store, model))
             executed = Scheduler(worker_store, runtime).run()
-            self.ui_events.put(("complete", executed))
-        except Exception as exc:  # noqa: BLE001 - surface worker failures in the UI
-            self.ui_events.put(("error", str(exc)))
+            event = ("complete", executed)
+        except Exception as exc:
+            event = ("error", str(exc))
         finally:
             if worker_store is not None:
                 worker_store.close()
+        self.ui_events.put(event)
 
     def _drain_ui_events(self):
         try:
-            while True:
-                event, value = self.ui_events.get_nowait()
-                if event == "complete":
-                    self.activity.set(f"本轮执行 {value} 个时间片")
-                    self.run_button.configure(state="normal")
-                    self._refresh_tasks()
-                elif event == "status":
-                    self.activity.set(value)
-                elif event == "error":
-                    self.activity.set("调度发生错误")
-                    self.run_button.configure(state="normal")
-                    messagebox.showerror("调度错误", value, parent=self.root)
+            event, value = self.ui_events.get_nowait()
         except queue.Empty:
             pass
-        self.root.after(250, self._drain_ui_events)
+        else:
+            self.worker = None
+            resume, self.resume_requested = self.resume_requested, False
+            self.run_button.configure(state="normal")
+            if event == "complete":
+                self.activity.set(f"本轮执行 {value} 个时间片")
+                self._refresh_tasks()
+                if resume and self.store.next_queued():
+                    self._run_queue()
+            else:
+                self.activity.set("调度发生错误")
+                messagebox.showerror("调度错误", value, parent=self.root)
+        self.event_job = self.root.after(150, self._drain_ui_events)
 
     def _refresh_tasks(self):
         selected = self._selected_task_id()
@@ -359,8 +377,14 @@ class AgentOSApp:
             counts[task["status"]] = counts.get(task["status"], 0) + 1
         self.metric_vars["all"].set(str(len(tasks)))
         self.metric_vars["active"].set(
-            str(counts["queued"] + counts["running"] + counts["retry_wait"])
+            str(counts["queued"] + counts["running"] + counts["blocked"] + counts["retry_wait"])
         )
+        waiting = [t for t in tasks if t["status"] in TITLES]
+        self.attention.set(f"等待模型 {counts['blocked']}    待处理 {len(waiting)}")
+        if self.session:
+            ready = self.session.current() is not None
+            self.key_status.set("DeepSeek 密钥已验证" if ready else "DeepSeek 待验证")
+            self.clear_key.configure(state="normal" if ready else "disabled")
         self.metric_vars["done"].set(str(counts["done"]))
         self.metric_vars["failed"].set(str(counts["failed"]))
         current_ids = {str(task["id"]) for task in tasks}
@@ -390,21 +414,35 @@ class AgentOSApp:
                 f"{task['retry_count']}/{task['retry_round']}",
             )
             item_id = str(task["id"])
+            tags = ("waiting",) if task["status"] in TITLES else (("odd",) if task["id"] % 2 else ())
             if self.tasks.exists(item_id):
-                self.tasks.item(item_id, values=values,
-                                tags=("odd",) if task["id"] % 2 else ())
+                self.tasks.item(item_id, values=values, tags=tags)
             else:
-                self.tasks.insert("", "end", iid=item_id, values=values,
-                                  tags=("odd",) if task["id"] % 2 else ())
+                self.tasks.insert("", "end", iid=item_id, values=values, tags=tags)
 
         if selected and self.tasks.exists(str(selected)):
             self.tasks.selection_set(str(selected))
         if selected:
             self._show_task_events(selected)
 
+        self.notified.intersection_update(t["review_id"] for t in waiting)
+        if self.dialog is None and not self.root.grab_current():
+            for task in waiting:
+                if task["review_id"] not in self.notified:
+                    self._inspect(task["id"])
+                    break
+
+    def schedule_refresh(self):
+        if self.refresh_job is None:
+            self.refresh_job = self.root.after_idle(self._refresh_after_dialog)
+
+    def _refresh_after_dialog(self):
+        self.refresh_job = None
+        self._refresh_tasks()
+
     def _auto_refresh(self):
         self._refresh_tasks()
-        self.root.after(1200, self._auto_refresh)
+        self.poll_job = self.root.after(1200, self._auto_refresh)
 
     def _selected_task_id(self):
         selection = self.tasks.selection()
@@ -424,7 +462,7 @@ class AgentOSApp:
         self.selected_task_id = task_id
         self.visible_event_ids = event_ids
         task = self.store.get_task(task_id)
-        self.log_title.set(f"任務 #{task_id} 运行记录 · {task['title']}" if task else "任务运行记录")
+        self.log_title.set(f"任务 #{task_id} 运行记录 · {task['title']}" if task else "任务运行记录")
         for event in reversed(events):
             timestamp = event["created_at"].replace("T", " ")
         self.log_view.configure(state="normal")
@@ -437,9 +475,33 @@ class AgentOSApp:
             line = f"{timestamp}  {level.upper():<5}  {event['message']}\n"
             self.log_view.insert("end", line, level if level in {"warn", "error"} else "info")
         if task and task["error"]:
-            self.log_view.insert("end", f"\n错误信息  {task['error']}\n", "error")
+            self.log_view.insert("end", f"\n状态说明  {task['error']}\n",
+                                 "warn" if task["status"] in TITLES else "error")
         self.log_view.see("end")
         self.log_view.configure(state="disabled")
+
+    def _open_selected(self, _event=None):
+        task = self.store.get_task(self._selected_task_id())
+        if task and task["status"] in TITLES:
+            self._inspect()
+        else:
+            self._open_report()
+
+    def _inspect(self, tid=None):
+        if self.dialog is not None:
+            self.dialog.deiconify()
+            self.dialog.lift()
+            return
+        tid = tid or self._selected_task_id()
+        task = self.store.get_task(tid)
+        if not task:
+            messagebox.showinfo("操作明细", "请先选中任务。", parent=self.root)
+            return
+        if task["status"] in TITLES:
+            self.notified.add(task["review_id"])
+            self.tasks.selection_set(str(tid))
+            self.tasks.see(str(tid))
+        self.dialog = ReviewWindow(self, task)
 
     def _open_report(self):
         task_id = self._selected_task_id()
@@ -501,6 +563,13 @@ class AgentOSApp:
         self._refresh_tasks()
 
     def _close(self):
+        for job in (self.event_job, self.poll_job, self.refresh_job):
+            if job:
+                self.root.after_cancel(job)
+        if self.dialog:
+            self.dialog.destroy()
+        if self.session:
+            self.session.clear()
         self.store.close()
         self.root.destroy()
 

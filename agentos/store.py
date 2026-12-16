@@ -1,6 +1,10 @@
 """SQLite 持久化状态库：任务、文本分块、检查点与运行日志。"""
 
+from contextlib import contextmanager
 import json
+import time
+
+from . import config
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -53,6 +57,28 @@ CREATE TABLE IF NOT EXISTS events (
     message    TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS operations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    idx INTEGER,
+    model TEXT,
+    status TEXT NOT NULL,
+    started TEXT NOT NULL,
+    ended TEXT,
+    elapsed REAL DEFAULT 0,
+    input_tokens INTEGER DEFAULT 0,
+    output_tokens INTEGER DEFAULT 0,
+    usage_source TEXT DEFAULT '',
+    reserved INTEGER DEFAULT 0,
+    deadline REAL DEFAULT 0,
+    target TEXT,
+    expected TEXT,
+    observed TEXT,
+    detail TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ops_task ON operations(task_id, id);
 """
 
 TASK_FIELDS = {
@@ -65,7 +91,7 @@ TASK_FIELDS = {
     "error",
     "result_path",
     "title",
-    "path",
+    "path", "grant_key", "force_local", "attempt", "review_id", "suffix",
 }
 
 
@@ -78,8 +104,32 @@ class Store:
         self.conn = sqlite3.connect(db_path)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        self.depth = 0
+        self._begin()
         self._migrate_tasks()
-        self.conn.commit()
+        self._commit()
+
+    def _begin(self):
+        if not self.depth:
+            self.conn.execute("BEGIN IMMEDIATE")
+
+    def _commit(self):
+        if not self.depth:
+            self.conn.commit()
+
+    @contextmanager
+    def atomic(self):
+        """允许复用各写入方法，只由最外层提交。"""
+        self._begin()
+        self.depth += 1
+        try:
+            yield
+        except BaseException:
+            self.conn.rollback()
+            raise
+        finally:
+            self.depth -= 1
+        self._commit()
 
     def close(self):
         self.conn.close()
@@ -89,6 +139,17 @@ class Store:
             row["name"] for row in self.conn.execute("PRAGMA table_info(tasks)")
         }
         migrations = (
+            ("call_limit", "INTEGER NOT NULL DEFAULT 100"),
+            ("time_limit", "INTEGER NOT NULL DEFAULT 600"),
+            ("token_limit", "INTEGER NOT NULL DEFAULT 200000"),
+            ("calls", "INTEGER NOT NULL DEFAULT 0"),
+            ("elapsed", "REAL NOT NULL DEFAULT 0"),
+            ("tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("attempt", "INTEGER NOT NULL DEFAULT 0"),
+            ("grant_key", "TEXT"),
+            ("force_local", "INTEGER NOT NULL DEFAULT 0"),
+            ("review_id", "INTEGER"),
+            ("suffix", "TEXT NOT NULL DEFAULT ''"),
             ("retry_round", "INTEGER NOT NULL DEFAULT 0"),
             ("retry_at", "TEXT"),
             ("queue_order", "INTEGER NOT NULL DEFAULT 0"),
@@ -109,7 +170,7 @@ class Store:
         """返回 (task, created)。相同内容哈希只建立一个任务。"""
         ts = now()
         try:
-            self.conn.execute("BEGIN IMMEDIATE")
+            self._begin()
             cur = self.conn.execute(
                 "INSERT INTO tasks(path, title, content_hash, created_at, updated_at)"
                 " VALUES (?, ?, ?, ?, ?)",
@@ -117,8 +178,8 @@ class Store:
             )
             task_id = cur.lastrowid
             self.conn.execute(
-                "UPDATE tasks SET queue_order = ? WHERE id = ?",
-                (self._next_queue_order(), task_id),
+                "UPDATE tasks SET queue_order = ?, call_limit=?, time_limit=?, token_limit=? WHERE id = ?",
+                (self._next_queue_order(), config.CALL_LIMIT, config.TIME_LIMIT, config.TOKEN_LIMIT, task_id),
             )
             self.conn.commit()
             return self.get_task(task_id), True
@@ -149,10 +210,10 @@ class Store:
                 self.conn.rollback()
                 return None
             task = dict(row)
-            if task["status"] == "running":
+            if task["status"] in ("running", "blocked"):
                 raise ValueError("运行中的任务不能删除")
 
-            for table in ("chunks", "checkpoints", "events"):
+            for table in ("chunks", "checkpoints", "events", "operations"):
                 self.conn.execute(
                     f"DELETE FROM {table} WHERE task_id = ?", (task_id,)
                 )
@@ -211,7 +272,7 @@ class Store:
             )
             cur = self.conn.execute(
                 "UPDATE tasks SET status = 'queued', queue_order = ?, updated_at = ?"
-                " WHERE id = ? AND status = 'running'",
+                " WHERE id = ? AND status IN ('running','blocked')",
                 (self._next_queue_order(), ts, task_id),
             )
             if cur.rowcount != 1:
@@ -219,26 +280,12 @@ class Store:
             self.conn.execute(
                 "INSERT INTO events(task_id, kind, level, message, created_at)"
                 " VALUES (?, 'chunk_complete', 'info', ?, ?)",
-                (task_id, f"第 {idx + 1} 块{label}已保存，任务让出执行槽", ts),
+                (task_id, f"第 {idx + 1} 块{label}已保存，任务唤醒并排到队尾", ts),
             )
             self.conn.commit()
         except Exception:
             self.conn.rollback()
             raise
-
-    def reset_running(self) -> int:
-        """重启后将运行中任务放回就绪队列原位置，保留已保存的阶段检查点。"""
-        rows = self.conn.execute(
-            "SELECT id FROM tasks WHERE status = 'running' ORDER BY id"
-        ).fetchall()
-        for row in rows:
-            self.conn.execute(
-                "UPDATE tasks SET status = 'queued', retry_at = NULL, updated_at = ?"
-                " WHERE id = ?",
-                (now(), row["id"]),
-            )
-        self.conn.commit()
-        return len(rows)
 
     def promote_due_retries(self) -> int:
         """将到期任务重新放到就绪队列尾部。"""
@@ -342,7 +389,7 @@ class Store:
         self.conn.commit()
 
     def count(self, table: str, where: str = "", params=()) -> int:
-        if table not in {"tasks", "chunks", "events", "checkpoints"}:
+        if table not in {"tasks", "chunks", "events", "checkpoints", "operations"}:
             raise ValueError(table)
         sql = f"SELECT COUNT(*) FROM {table}"
         if where:
@@ -351,3 +398,132 @@ class Store:
 
     def count_model_calls(self) -> int:
         return self.count("events", "kind = 'model_call'")
+
+    def claim(self):
+        with self.atomic():
+            task = self.next_queued()
+            if task:
+                self.update_task(task["id"], status="running", error=None)
+            return task
+
+    def operations(self, tid):
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM operations WHERE task_id=? ORDER BY id", (tid,))]
+
+    def operation(self, oid):
+        row = self.conn.execute("SELECT * FROM operations WHERE id=?", (oid,)).fetchone()
+        return dict(row) if row else None
+
+    def start(self, tid, kind, *, idx=None, model=None, target=None, expected=None,
+              observed=None, reserved=0, deadline=0, detail=""):
+        cur = self.conn.execute(
+            "INSERT INTO operations(task_id,kind,status,started,idx,model,target,"
+            "expected,observed,reserved,deadline,detail) VALUES (?,?,'pending',?,?,?,?,?,?,?,?,?)",
+            (tid, kind, datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+             idx, model, target, expected, observed, reserved, deadline, detail))
+        self._commit()
+        return cur.lastrowid
+
+    def finish(self, oid, status="ok", detail="", elapsed=0, usage=(0, 0, "")):
+        """结算操作。未返回用量的在线请求按预留值保守计入。"""
+        with self.atomic():
+            op = self.operation(oid)
+            if op["status"] != "pending":
+                raise ValueError(f"操作 {oid} 已结算")
+            incoming, outgoing, source = usage
+            if op["reserved"] and not source:
+                incoming, outgoing, source = op["reserved"], 0, "reserved"
+            self.conn.execute(
+                "UPDATE operations SET status=?,ended=?,elapsed=?,input_tokens=?,"
+                "output_tokens=?,usage_source=?,detail=? WHERE id=?",
+                (status, datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                 elapsed, incoming, outgoing, source, detail or op["detail"], oid))
+            self.conn.execute(
+                "UPDATE tasks SET elapsed=elapsed+?, tokens=tokens+? WHERE id=?",
+                (elapsed, incoming + outgoing, op["task_id"]))
+
+    @contextmanager
+    def measure(self, tid, kind):
+        oid = self.start(tid, kind)
+        started = time.monotonic()
+        try:
+            yield
+        except Exception as exc:
+            self.finish(oid, "failed", str(exc), time.monotonic() - started)
+            raise
+        self.finish(oid, elapsed=time.monotonic() - started)
+
+    def enqueue(self, tid, **fields):
+        self.update_task(tid, status="queued", queue_order=self._next_queue_order(),
+                         error=None, retry_at=None, **fields)
+
+    def pause(self, tid, status, reason, **metadata):
+        with self.atomic():
+            oid = self.start(tid, status, detail=reason, **metadata)
+            self.update_task(tid, status=status, error=reason, review_id=oid)
+            self.add_event(tid, reason, kind=status, level="warn")
+
+    def decide(self, tid, action, *, calls=0, seconds=0, tokens=0, review_id=None):
+        """判断和变更在同一写事务，避免重复批准或对过期弹窗作出决定。"""
+        with self.atomic():
+            task = self.get_task(tid)
+            if not task:
+                raise ValueError("任务不存在")
+            status = task["status"]
+            oid = task["review_id"]
+            if review_id is not None and review_id != oid:
+                raise ValueError("审批已变化，请刷新后重新核对")
+            if action == "budget":
+                if status not in ("queued", "budget_wait", "approval", "verify", "uncertain"):
+                    raise ValueError("请在任务就绪或暂停时追加预算")
+                if min(calls, seconds, tokens) < 0 or not any((calls, seconds, tokens)):
+                    raise ValueError("请提供非负额度，至少一项大于零")
+                self.conn.execute(
+                    "UPDATE tasks SET call_limit=call_limit+?,time_limit=time_limit+?,"
+                    "token_limit=token_limit+? WHERE id=?", (calls, seconds, tokens, tid))
+                if status == "budget_wait":
+                    self.finish(oid, "resumed")
+                    self.enqueue(tid, review_id=None)
+                message = f"追加 {calls} 次、{seconds} 秒、{tokens} Token"
+            else:
+                if status not in ("approval", "verify", "uncertain") or not oid:
+                    raise ValueError("任务没有待审批事项")
+                op = self.operation(oid)
+                message = f"操作 #{oid} {action} · {op['detail']}"
+                if action == "reject":
+                    self.update_task(tid, status="rejected", error="用户拒绝", review_id=None)
+                elif action == "local" and status != "verify":
+                    self.enqueue(tid, force_local=1, grant_key=None, review_id=None, attempt=0)
+                elif action == "save-as" and status == "verify":
+                    self.enqueue(tid, suffix=f"_{oid}", review_id=None)
+                elif action == "approve" and status in ("approval", "uncertain"):
+                    self.enqueue(tid, grant_key=op["expected"], review_id=None)
+                elif action == "overwrite" and status == "verify":
+                    self.enqueue(tid, review_id=oid)
+                else:
+                    raise ValueError("操作与当前等待原因不匹配")
+                self.finish(oid, action)
+            self.finish(self.start(tid, action, detail=message))
+            self.add_event(tid, message, kind="decision")
+
+    def recover(self):
+        """仅在持有调度器锁时调用。未决发布由写入阶段按原计划核验。"""
+        with self.atomic():
+            rows = self.conn.execute(
+                "SELECT id FROM tasks WHERE status IN ('running','blocked') ORDER BY id"
+            ).fetchall()
+            for row in rows:
+                tid = row["id"]
+                pending = self.conn.execute(
+                    "SELECT * FROM operations WHERE task_id=? AND status='pending'", (tid,)
+                ).fetchall()
+                self.enqueue(tid)
+                for op in pending:
+                    if op["kind"] == "publish":
+                        continue
+                    self.finish(op["id"], "interrupted", "中断，结果未知", op["deadline"])
+                    if op["reserved"]:
+                        self.pause(tid, "uncertain",
+                                   f"在线操作 #{op['id']} {op['model']} 中断，可能已计费。批准将重发该块。",
+                                   model=op["model"], expected=op["expected"], idx=op["idx"])
+            return len(rows)

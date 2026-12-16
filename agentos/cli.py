@@ -15,7 +15,7 @@ import os
 import sys
 import time
 
-from . import config
+from . import config, views
 from .model import DeepSeekModel, build_model
 from .pdf import hash_file
 from .runtime import AgentRuntime
@@ -73,6 +73,9 @@ def cmd_run(args) -> int:
     except (SchedulerLockError, ValueError, RuntimeError) as exc:
         print(f"[错误] {exc}")
         return 2
+    for t in store.list_tasks():
+        if t["status"] in ("approval", "budget_wait", "verify", "uncertain", "failed"):
+            print(f"#{t['id']} {t['status']}  {views.explain(t)}")
     print(f"调度结束，本次执行 {executed} 个时间片。")
     return 0
 
@@ -145,7 +148,7 @@ def cmd_watch(args) -> int:
                     )
 
             try:
-                scheduler.run(limit=1, wait_for_retry=False)
+                scheduler.run(limit=config.CONCURRENCY, wait_for_retry=False)
             except SchedulerLockError as exc:
                 print(f"[提示] {exc}")
             time.sleep(args.interval)
@@ -160,12 +163,12 @@ def cmd_status(args) -> int:
     if not tasks:
         print("暂无任务。")
         return 0
-    print(f"{'ID':<4}{'状态':<12}{'阶段':<12}{'模型失败/任务重试轮次':<20}{'标题'}")
+    print(f"{'ID':<4}{'状态':<15}{'阶段':<12}{'模型失败/任务重试轮次':<20}{'标题'}")
     print("-" * 88)
     for task in tasks:
         retry_status = f"{task['retry_count']}/{task['retry_round']}"
         print(
-            f"{task['id']:<4}{task['status']:<12}{task['stage']:<12}"
+            f"{task['id']:<4}{task['status']:<15}{task['stage']:<12}"
             f"{retry_status:<20}{task['title']}"
         )
         progress = store.chunk_progress(task["id"])
@@ -176,8 +179,9 @@ def cmd_status(args) -> int:
             )
         if task["retry_at"]:
             print(f"     计划重试：{task['retry_at']}")
+        print("     " + views.quota(task))
         if task["error"]:
-            print(f"     错误：{task['error']}")
+            print("     " + views.explain(task))
         if task["result_path"]:
             print(f"     报告：{task['result_path']}")
     return 0
@@ -224,6 +228,27 @@ def cmd_logs(args) -> int:
         task = f"#{event['task_id']}" if event["task_id"] else "-"
         print(f"{event['created_at']}  {task:<4} {event['level']:<5} {event['message']}")
     return 0
+
+
+def cmd_control(args):
+    store = Store(config.DB_PATH)
+    try:
+        task = store.get_task(args.task_id)
+        if not task:
+            raise ValueError("找不到任务")
+        if args.cmd == "ops":
+            print(views.details(store, task))
+        else:
+            store.decide(args.task_id, args.cmd, review_id=getattr(args, "review", None),
+                         calls=getattr(args, "calls", 0), seconds=getattr(args, "seconds", 0),
+                         tokens=getattr(args, "tokens", 0))
+            print("当前状态", store.get_task(args.task_id)["status"], "。用 run 继续调度。")
+        return 0
+    except (ValueError, OverflowError) as exc:
+        print(f"[错误] {exc}")
+        return 2
+    finally:
+        store.close()
 
 
 def cmd_demo(args) -> int:
@@ -281,6 +306,21 @@ def build_parser():
     logs.add_argument("task_id", type=int, nargs="?")
     logs.add_argument("--limit", type=int, default=30)
     logs.set_defaults(func=cmd_logs)
+
+    for action, help_text in {
+        "ops": "查看操作明细和用量", "approve": "批准外发或重发（需审批号）",
+        "reject": "拒绝当前审批", "local": "剩余分块改用本地模型",
+        "save-as": "保留原报告并另存", "overwrite": "批准覆盖当前版本（需审批号）",
+        "budget": "追加预算",
+    }.items():
+        command = sub.add_parser(action, help=help_text)
+        command.add_argument("task_id", type=int)
+        if action in ("approve", "overwrite"):
+            command.add_argument("review", type=int, help="status 提示的审批操作号")
+        if action == "budget":
+            for field in ("calls", "seconds", "tokens"):
+                command.add_argument("--" + field, type=int, default=0)
+        command.set_defaults(func=cmd_control)
 
     demo = sub.add_parser("demo", help="运行故障恢复演示")
     demo.set_defaults(func=cmd_demo)

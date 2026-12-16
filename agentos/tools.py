@@ -5,11 +5,10 @@
 
 import multiprocessing
 import os
-import signal
-import tempfile
 import time
 
 from . import config
+from .model import DeepSeekAuthError
 from .pdf import ExtractError, extract_text, hash_file
 
 
@@ -27,7 +26,8 @@ class ToolTimeout(ToolError):
 
 def _model_worker(connection, model, system: str, user: str):
     try:
-        connection.send((True, model.complete(system, user)))
+        result = model.complete(system, user)
+        connection.send((True, result, getattr(model, "usage", None)))
     except BaseException as exc:  # noqa: BLE001 - 将工作进程错误传回调度进程
         try:
             connection.send((False, type(exc).__name__, str(exc)))
@@ -46,7 +46,7 @@ def _stop_worker(process):
         process.join()
 
 
-def _run_with_timeout(model, system: str, user: str, timeout: float):
+def _run_with_timeout(model, system: str, user: str, timeout: float, with_usage=False):
     if timeout <= 0:
         raise ValueError("模型调用超时必须大于 0 秒")
 
@@ -79,7 +79,9 @@ def _run_with_timeout(model, system: str, user: str, timeout: float):
         if process.is_alive():
             _stop_worker(process)
         if response[0]:
-            return response[1]
+            return response[1:] if with_usage else response[1]
+        if response[1] == "DeepSeekAuthError":
+            raise DeepSeekAuthError("DeepSeek 拒绝了当前密钥，请重新验证。")
         raise ToolError(f"{response[1]}: {response[2]}")
     finally:
         receiver.close()
@@ -118,47 +120,25 @@ class ToolRuntime:
         return text
 
     # ---------- 模型调用 ----------
-    def _inject_failure(self) -> bool:
-        limit = int(os.environ.get("AGENTOS_INJECT_FAILURES", "0") or 0)
-        return limit > 0 and self._attempts <= limit
-
-    def call_model(self, task_id: int, system: str, user: str, label: str = "") -> str:
-        last_error = None
-        for attempt in range(1, self.max_retries + 1):
-            self._attempts += 1
-            try:
-                if self._inject_failure():
-                    raise ToolError("注入的模型故障")
-                result = _run_with_timeout(
-                    self.model, system, user, self.timeout
-                )
-                if not isinstance(result, str) or not result.strip():
-                    raise ToolError("模型返回了空结果")
-            except Exception as exc:  # noqa: BLE001 - 模型错误按暂时性故障处理
-                last_error = exc
-                self.store.add_event(
-                    task_id,
-                    f"模型调用失败（{label}，第 {attempt}/{self.max_retries} 次）：{exc}",
-                    level="warn",
-                )
-                task = self.store.get_task(task_id)
-                retry_count = int(task["retry_count"]) if task else 0
-                self.store.update_task(task_id, retry_count=retry_count + 1)
-                if attempt < self.max_retries:
-                    time.sleep(0.2)
-                continue
-            self.successful_calls += 1
-            self.store.add_event(
-                task_id, f"模型调用成功（{label}，第 {attempt} 次）", kind="model_call"
-            )
-            return result
-        raise RetryableToolError(f"模型调用失败且本轮重试耗尽：{last_error}")
+    @staticmethod
+    def request(model, system, user, timeout, inject):
+        """工作线程只接触调用参数，SQLite 始终由调度线程持有。"""
+        started = time.monotonic()
+        try:
+            if inject:
+                raise RetryableToolError("注入的模型故障")
+            result, usage = _run_with_timeout(model, system, user, timeout, with_usage=True)
+            if not isinstance(result, str) or not result.strip():
+                raise ToolError("模型返回了空结果")
+            return result, usage, None, time.monotonic() - started
+        except Exception as exc:
+            return None, None, exc, time.monotonic() - started
 
     def check_crash(self):
         """故障注入：第 N 次成功调用且结果已持久化后，强制杀死进程。"""
         crash_after = int(os.environ.get("AGENTOS_CRASH_AFTER_CALLS", "0") or 0)
         if crash_after and self.successful_calls == crash_after:
-            os.kill(os.getpid(), signal.SIGKILL)
+            os._exit(91)
 
     def check_crash_before_chunk_commit(self):
         """故障注入：模型返回后、分块结果事务提交前强制杀死进程。"""
@@ -166,24 +146,4 @@ class ToolRuntime:
             os.environ.get("AGENTOS_CRASH_BEFORE_CHUNK_COMMIT", "0") or 0
         )
         if crash_before and self.successful_calls == crash_before:
-            os.kill(os.getpid(), signal.SIGKILL)
-
-    # ---------- 结果写入 ----------
-    def write_report(self, task_id: int, path: str, content: str):
-        """先写临时文件再原子替换，避免崩溃产生半截报告。"""
-        directory = os.path.dirname(os.path.abspath(path))
-        os.makedirs(directory, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(
-            dir=directory, prefix=".tmp_report_", suffix=".md"
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as file:
-                file.write(content)
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(tmp_path, path)
-        except BaseException:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-            raise
-        self.store.add_event(task_id, f"报告已原子写入: {path}")
+            os._exit(91)

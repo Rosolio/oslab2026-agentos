@@ -10,8 +10,11 @@ import json
 import os
 import re
 import time
+import threading
 import urllib.error
 import urllib.request
+
+from . import config
 
 SYSTEM_SUMMARY = (
     "你是课程资料整理助手。请用不超过 150 字提炼给定课程文本的要点，"
@@ -81,10 +84,10 @@ class LocalModel:
 class AnthropicModel:
     """可选的真实模型后端，使用官方 anthropic SDK。"""
 
-    def __init__(self, model_id: str = None, max_tokens: int = 4096):
+    def __init__(self, model_id: str = None, max_tokens: int = config.OUTPUT_LIMIT):
         import anthropic  # 延迟导入，未安装时不影响离线模式
 
-        self.client = anthropic.Anthropic()
+        self.client = anthropic.Anthropic(max_retries=0)
         self.model_id = model_id or os.environ.get("AGENTOS_MODEL_ID", "claude-opus-5-5")
         self.max_tokens = max_tokens
 
@@ -101,7 +104,12 @@ class AnthropicModel:
             system=system,
             messages=[{"role": "user", "content": user}],
         )
+        self.usage = (response.usage.input_tokens, response.usage.output_tokens)
         return "".join(block.text for block in response.content if block.type == "text")
+
+
+class DeepSeekAuthError(RuntimeError):
+    """服务明确拒绝本次凭证。"""
 
 
 class DeepSeekModel:
@@ -139,13 +147,12 @@ class DeepSeekModel:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:1000]
             if exc.code in {401, 403}:
-                raise RuntimeError(
+                raise DeepSeekAuthError(
                     "DeepSeek API Key 无效或无权访问。请检查完整密钥后重试。"
                 ) from exc
             raise RuntimeError(
-                f"DeepSeek API 验证失败（HTTP {exc.code}）：{detail}"
+                f"DeepSeek API 验证失败（HTTP {exc.code}）"
             ) from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(f"无法连接 DeepSeek API：{exc.reason}") from exc
@@ -163,6 +170,7 @@ class DeepSeekModel:
                     {"role": "user", "content": user},
                 ],
                 "temperature": 0.2,
+                "max_tokens": config.OUTPUT_LIMIT,
                 "stream": False,
             }
         ).encode("utf-8")
@@ -179,9 +187,10 @@ class DeepSeekModel:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:1000]
+            if exc.code in {401, 403}:
+                raise DeepSeekAuthError("DeepSeek 拒绝了当前密钥，请重新验证。") from exc
             raise RuntimeError(
-                f"DeepSeek API 请求失败（HTTP {exc.code}）：{detail}"
+                f"DeepSeek API 请求失败（HTTP {exc.code}）"
             ) from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(f"无法连接 DeepSeek API：{exc.reason}") from exc
@@ -194,7 +203,39 @@ class DeepSeekModel:
             raise RuntimeError("DeepSeek API 返回内容格式异常") from exc
         if not isinstance(content, str) or not content.strip():
             raise RuntimeError("DeepSeek API 返回了空内容")
+        usage = payload.get("usage") or {}
+        self.usage = (usage.get("prompt_tokens"), usage.get("completion_tokens"))
         return content.strip()
+
+
+class DeepSeekSession:
+    """GUI 会话只共享已验证的客户端。隔离进程只接收单次请求的客户端。"""
+
+    def __init__(self):
+        self.model_id = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
+        self.name = f"DeepSeekModel/{self.model_id}"
+        self._lock = threading.Lock()
+        self._client = None
+        self._use_env = True
+
+    def current(self):
+        with self._lock:
+            return self._client
+
+    def set_verified(self, client):
+        if client.model_id != self.model_id:
+            raise ValueError("模型已变化，请重新审批")
+        with self._lock:
+            self._client = client
+
+    def clear(self):
+        with self._lock:
+            self._client = None
+            self._use_env = False
+
+    def environment_key(self):
+        with self._lock:
+            return os.getenv("DEEPSEEK_API_KEY", "").strip() if self._use_env else ""
 
 
 def build_model(api_key: str = None, prompt_for_key: bool = True):
